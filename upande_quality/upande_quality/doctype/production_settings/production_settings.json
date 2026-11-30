@@ -27,6 +27,7 @@
   "hide_allocation_planning_sequence",
   "show_allocation_shortages",
   "bypass_cut_stage_by_default",
+  "show_mixes_per_bunch",
   "allocation_planning_section",
   "allocation_horizon_days",
   "allocation_planning_col",
@@ -111,7 +112,6 @@
    "fieldname": "grade_b_discard_age",
    "fieldtype": "Int",
    "label": "Grade B Discard Age",
-   "description": "Required. Number of days stems stay in the farm's Grade B warehouse after a Discard Request is approved, before the bucket shows in the quality app to be discarded. Enter 0 for no waiting. Discard Requests cannot be approved until this is filled in.",
    "reqd": 1
   },
   {
@@ -199,16 +199,14 @@
    "fieldname": "progressive_issuing",
    "fieldtype": "Check",
    "label": "Progressive Issuing",
-   "default": "0",
-   "description": "A pick list still waiting for buckets from other farms can be issued and packed for its complete boxes; the others are greyed out until their buckets are shelved."
+   "default": "0"
   },
   {
    "fieldname": "progressive_issuing_from_boxes",
    "fieldtype": "Int",
    "label": "Start Issuing From (Boxes)",
    "default": "10",
-   "depends_on": "eval:doc.progressive_issuing",
-   "description": "How many boxes must be complete on the sales farm's shelf before issuing starts. An order with fewer boxes waits for all of them."
+   "depends_on": "eval:doc.progressive_issuing"
   },
   {
    "fieldname": "column_break_ip",
@@ -232,7 +230,6 @@
   },
   {
    "default": "0",
-   "description": "When ticked, submitting a Roses Delivery Note creates its Sales Invoice (draft) automatically, one per Delivery Note. When unticked, no invoice is created on submit: select the submitted Delivery Notes you want billed together and create the invoice from them (Sales Invoice > Get Items From > Delivery Note).",
    "fieldname": "auto_invoice_on_delivery_note",
    "fieldtype": "Check",
    "label": "Create Sales Invoice When a Delivery Note Is Submitted"
@@ -268,8 +265,7 @@
    "fieldname": "group_bucket_requests_by_team",
    "fieldtype": "Check",
    "label": "Group Bucket Requests by Team",
-   "default": "0",
-   "description": "The app's Bucket Requests list its orders under the packing team they are for."
+   "default": "0"
   },
   {
    "default": "0",
@@ -428,6 +424,12 @@
    "label": "Bypass Cut Stage by Default"
   },
   {
+   "default": "0",
+   "fieldname": "show_mixes_per_bunch",
+   "fieldtype": "Check",
+   "label": "Show Mixes per Bunch"
+  },
+  {
    "fieldname": "production_tab",
    "fieldtype": "Tab Break",
    "label": "Harvesting"
@@ -525,7 +527,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-25 00:30:00.000000",
+ "modified": "2026-11-30 17:25:15.430488",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",

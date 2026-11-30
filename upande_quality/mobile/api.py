@@ -1829,8 +1829,24 @@ def createShelvingEntry():
 				)
 
 				if other_shelves:
-					# transfer bucket or not, it has physically come here: it moves off the old shelf, never refused
-					result["stale_transfer_shelves"] = other_shelves
+					# on a shelf at this farm: already shelved here, refused; at another farm it has physically
+					# come here from there (transfer or not), so it moves off the old shelf
+					here = shelf_doc.get("farm") or req_farm
+					farm_of = dict(
+						frappe.get_all(
+							"Shelf",
+							filters={"name": ("in", list({r.parent for r in other_shelves}))},
+							fields=["name", "farm"],
+							as_list=True,
+						)
+					)
+					same_farm = [r.parent for r in other_shelves if here and farm_of.get(r.parent) == here]
+					if same_farm:
+						result["passed"] = False
+						result["reason"] = validation_rule[3][0]
+						result["message"] = "The bucket is already shelved on {0}.".format(same_farm[0])
+					else:
+						result["stale_transfer_shelves"] = other_shelves
 
 			# two_buckets_per_shelf (2 max) - one bucket may now span several rows
 			# (one Shelf Item per variety), so count DISTINCT buckets, not rows.
