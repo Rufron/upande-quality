@@ -1832,11 +1832,15 @@ def createShelvingEntry():
 					# on a shelf at this farm: already shelved here, refused; at another farm it has physically
 					# come here from there (transfer or not), so it moves off the old shelf
 					here = shelf_doc.get("farm") or req_farm
-					same_farm = [
-						r.parent
-						for r in other_shelves
-						if here and frappe.db.get_value("Shelf", r.parent, "farm") == here
-					]
+					farm_of = dict(
+						frappe.get_all(
+							"Shelf",
+							filters={"name": ("in", list({r.parent for r in other_shelves}))},
+							fields=["name", "farm"],
+							as_list=True,
+						)
+					)
+					same_farm = [r.parent for r in other_shelves if here and farm_of.get(r.parent) == here]
 					if same_farm:
 						result["passed"] = False
 						result["reason"] = validation_rule[3][0]
