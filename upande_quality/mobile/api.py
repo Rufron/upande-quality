@@ -8,6 +8,7 @@
 
 import json
 import re
+import time
 
 import frappe
 from frappe import _
@@ -1074,8 +1075,17 @@ def createDiscardEntry():
 								},
 							}
 						else:
-							# Create discard entry
-							create_discard_entry(receiving_doc, result)
+							# Create discard entry. Nothing is written before it, so a deadlock or lock wait
+							# (busy cold-room hours) is rolled back and tried again rather than failing the scan.
+							for attempt in range(3):
+								try:
+									create_discard_entry(receiving_doc, result)
+									break
+								except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+									frappe.db.rollback()
+									if attempt == 2:
+										raise
+									time.sleep(0.5 * (attempt + 1))
 
 							# Remove bucket from shelf
 							remove_bucket_from_shelf(bucket_id, result)
