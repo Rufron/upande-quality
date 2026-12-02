@@ -8,6 +8,7 @@
 
 import json
 import re
+import time
 
 import frappe
 from frappe import _
@@ -1074,8 +1075,17 @@ def createDiscardEntry():
 								},
 							}
 						else:
-							# Create discard entry
-							create_discard_entry(receiving_doc, result)
+							# Create discard entry. Nothing is written before it, so a deadlock or lock wait
+							# (busy cold-room hours) is rolled back and tried again rather than failing the scan.
+							for attempt in range(3):
+								try:
+									create_discard_entry(receiving_doc, result)
+									break
+								except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+									frappe.db.rollback()
+									if attempt == 2:
+										raise
+									time.sleep(0.5 * (attempt + 1))
 
 							# Remove bucket from shelf
 							remove_bucket_from_shelf(bucket_id, result)
@@ -1439,9 +1449,24 @@ def createReceivingStockEntry():
 				}
 			)
 
+		# a sea freight harvest's order and line go on with the bucket
+		sea_freight = {}
+		if frappe.db.has_column("Stock Entry", "custom_sea_freight_order"):
+			for h in unclaimed:
+				tag = frappe.db.get_value(
+					"Stock Entry",
+					h["name"],
+					["custom_sea_freight_order", "custom_sea_freight_item"],
+					as_dict=True,
+				)
+				if tag and tag.custom_sea_freight_order:
+					sea_freight = dict(tag)
+					break
+
 		try:
 			stock_entry = frappe.get_doc(
 				{
+					**sea_freight,
 					"doctype": "Stock Entry",
 					"stock_entry_type": "Receiving",
 					"custom_bucket_id": bucket_id,
@@ -1728,6 +1753,18 @@ def createShelvingEntry():
 			result["reason"] = validation_rule[4][0]
 			result["message"] = validation_rule[4][1]
 			frappe.log_error("Farm Validation Failed", f"Farm is missing. Data: {data}")
+
+		# sea freight buckets are received and issued, never shelved
+		if result["passed"]:
+			try:
+				from upande_packhouse.api.sea_freight import shelving_block
+			except ImportError:  # an upande_packhouse without sea freight
+				shelving_block = None
+			sea_freight = shelving_block(data.get("bucket_id")) if shelving_block else None
+			if sea_freight:
+				result["passed"] = False
+				result["reason"] = "sea_freight"
+				result["message"] = sea_freight
 
 		# If prelim validation passed → load/create shelf
 		if result["passed"]:
@@ -16750,7 +16787,7 @@ def _received_not_shelved_buckets(day, scope):
 	(the receiving farm), or None for every farm."""
 	receipt_types = "('Receiving', 'Late Receipt')"
 	rows = frappe.db.sql(
-		"SELECT y.bucket, y.last_received, r.farm, r.custom_greenhouse AS greenhouse,"
+		"SELECT y.bucket, y.last_received, r.name AS entry, r.farm, r.custom_greenhouse AS greenhouse,"
 		" sed.item_code, sed.qty"
 		" FROM ("
 		"  SELECT x.bucket, x.last_received, IFNULL(("
@@ -16785,6 +16822,15 @@ def _received_not_shelved_buckets(day, scope):
 		{"day": day, "farms": scope},
 		as_dict=True,
 	)
+	# sea freight buckets are received and issued, never shelved: not waiting for a shelf
+	try:
+		from upande_packhouse.api.sea_freight import sea_freight_receipts
+	except ImportError:  # an upande_packhouse without sea freight
+		sea_freight_receipts = None
+	if sea_freight_receipts and rows:
+		sea_freight = sea_freight_receipts([r.entry for r in rows])
+		sf_buckets = {r.bucket for r in rows if r.entry in sea_freight}
+		rows = [r for r in rows if r.bucket not in sf_buckets]
 	buckets = {}
 	for r in rows:
 		b = buckets.setdefault(
