@@ -63,6 +63,31 @@ def _harvests(so_items, farm):
 	)
 
 
+def _qc_state(entries):
+	"""{receipt entry: farm QC decision} from upande_packhouse's Sea Freight QC."""
+	try:
+		from upande_packhouse.api.sea_freight import _qc_of
+	except ImportError:
+		return {}
+	return _qc_of(entries)
+
+
+@frappe.whitelist(methods=["GET"])
+def qc_bucket(bucket_id):
+	"""A received sea freight bucket scanned for farm intake QC."""
+	from upande_packhouse.api.sea_freight import qc_bucket as lookup
+
+	return lookup(bucket_id)
+
+
+@frappe.whitelist(methods=["POST"])
+def qc(bucket_id, decision, reason=None, farm=None):
+	"""Farm intake QC of a received sea freight bucket: Accepted or Rejected."""
+	from upande_packhouse.api.sea_freight import qc as decide
+
+	return decide(bucket_id, decision, reason, farm)
+
+
 def _transfer_state(sales_orders):
 	"""({sales order: its sales farm}, {(bucket, sales order): its Sea Freight Transfer}) from upande_packhouse."""
 	try:
@@ -135,12 +160,16 @@ def buckets(farm=None):
 		}
 		by_order.setdefault(p.sales_order, {"lines": [], "buckets": {}})["lines"].append(lines[p.so_item])
 	order_of = {p.so_item: p.sales_order for p in plans}
+	qcs = _qc_state([h.receiving_entry for h in harvests])
 	for h in harvests:
 		stems = int(h.stems or 0)
 		line = lines[h.so_item]
-		line["harvestedStems"] += stems
-		if h.receiving_entry:
-			line["receivedStems"] += stems
+		qc = qcs.get(h.receiving_entry, "") if h.receiving_entry else ""
+		# a bucket rejected at QC no longer counts for the order
+		if qc != "Rejected":
+			line["harvestedStems"] += stems
+			if h.receiving_entry:
+				line["receivedStems"] += stems
 		b = by_order[order_of[h.so_item]]["buckets"].setdefault(
 			h.bucket,
 			{
@@ -152,6 +181,7 @@ def buckets(farm=None):
 				"varieties": [],
 				"stems": 0,
 				"received": bool(h.receiving_entry),
+				"qc": qc,
 				"hub": hubs.get(order_of[h.so_item]) or "",
 				"remote": bool(
 					h.farm
