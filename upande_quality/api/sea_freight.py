@@ -38,6 +38,8 @@ def _plans(farm):
 
 def _harvests(so_items, farm):
 	"""One row per bucket and line: the Harvesting entries tagged to these lines, at this farm when given."""
+	if not so_items:
+		return []
 	cond = " AND se.farm = %(farm)s" if farm else ""
 	received = (
 		"MAX(IFNULL(se.custom_receiving_entry, ''))"
@@ -78,14 +80,31 @@ def load(bucket_id, farm=None):
 	return load_bucket(bucket_id, farm)
 
 
+@frappe.whitelist(methods=["POST"])
+def arrive(bucket_id, farm=None):
+	"""A sea freight bucket off the truck, scanned in at its sales farm: its stems move there, never shelved."""
+	from upande_packhouse.api.sea_freight import arrive as arrive_bucket
+
+	return arrive_bucket(bucket_id, farm)
+
+
 @frappe.whitelist(methods=["GET"])
 def buckets(farm=None):
 	"""Open sea freight orders planned to the farm, soonest delivery first: per line the stems planned here,
-	harvested and received, and the buckets harvested for them, each marked received or not."""
+	harvested and received, and the buckets harvested for them, each marked received or not. At the sales farm
+	an order's buckets go to, every farm's buckets of that order, so they are scanned in as they arrive."""
 	farm = (farm or "").strip() or None
 	if not _ready():
 		return {"orders": []}
 	plans = _plans(farm)
+	hub_orders = set()
+	if farm:
+		every = _plans(None)
+		hubs_all, _t = _transfer_state(sorted({p.sales_order for p in every}))
+		hub_orders = {so for so, hub in hubs_all.items() if (hub or "").lower() == farm.lower()}
+		plans = [p for p in plans if p.sales_order not in hub_orders] + [
+			p for p in every if p.sales_order in hub_orders
+		]
 	if not plans:
 		return {"orders": []}
 	names = sorted({p.sales_order for p in plans})
@@ -98,7 +117,9 @@ def buckets(farm=None):
 			fields=["name", "customer", "customer_name", "delivery_date", *extra],
 		)
 	}
-	harvests = _harvests([p.so_item for p in plans], farm)
+	harvests = list(_harvests([p.so_item for p in plans if p.sales_order not in hub_orders], farm))
+	if hub_orders:
+		harvests += _harvests([p.so_item for p in plans if p.sales_order in hub_orders], None)
 	hubs, transfers = _transfer_state(names)
 
 	lines, by_order = {}, {}
