@@ -1439,9 +1439,24 @@ def createReceivingStockEntry():
 				}
 			)
 
+		# a sea freight harvest's order and line go on with the bucket
+		sea_freight = {}
+		if frappe.db.has_column("Stock Entry", "custom_sea_freight_order"):
+			for h in unclaimed:
+				tag = frappe.db.get_value(
+					"Stock Entry",
+					h["name"],
+					["custom_sea_freight_order", "custom_sea_freight_item"],
+					as_dict=True,
+				)
+				if tag and tag.custom_sea_freight_order:
+					sea_freight = dict(tag)
+					break
+
 		try:
 			stock_entry = frappe.get_doc(
 				{
+					**sea_freight,
 					"doctype": "Stock Entry",
 					"stock_entry_type": "Receiving",
 					"custom_bucket_id": bucket_id,
