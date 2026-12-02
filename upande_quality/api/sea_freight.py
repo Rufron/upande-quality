@@ -61,6 +61,23 @@ def _harvests(so_items, farm):
 	)
 
 
+def _transfer_state(sales_orders):
+	"""({sales order: its sales farm}, {(bucket, sales order): its Sea Freight Transfer}) from upande_packhouse."""
+	try:
+		from upande_packhouse.api.sea_freight import _hubs, _transfers
+	except ImportError:  # an upande_packhouse without sea freight transfers
+		return {}, {}
+	return _hubs(sales_orders), _transfers(sales_orders)
+
+
+@frappe.whitelist(methods=["POST"])
+def load(bucket_id, farm=None):
+	"""A received sea freight bucket scanned onto the truck to its order's sales farm (never shelved)."""
+	from upande_packhouse.api.sea_freight import load as load_bucket
+
+	return load_bucket(bucket_id, farm)
+
+
 @frappe.whitelist(methods=["GET"])
 def buckets(farm=None):
 	"""Open sea freight orders planned to the farm, soonest delivery first: per line the stems planned here,
@@ -82,6 +99,7 @@ def buckets(farm=None):
 		)
 	}
 	harvests = _harvests([p.so_item for p in plans], farm)
+	hubs, transfers = _transfer_state(names)
 
 	lines, by_order = {}, {}
 	for p in plans:
@@ -113,6 +131,14 @@ def buckets(farm=None):
 				"varieties": [],
 				"stems": 0,
 				"received": bool(h.receiving_entry),
+				"hub": hubs.get(order_of[h.so_item]) or "",
+				"remote": bool(
+					h.farm
+					and hubs.get(order_of[h.so_item])
+					and h.farm.lower() != hubs[order_of[h.so_item]].lower()
+				),
+				"loaded": bool(transfers.get((h.bucket, order_of[h.so_item]))),
+				"arrived": (transfers.get((h.bucket, order_of[h.so_item])) or {}).get("status") == "Arrived",
 			},
 		)
 		b["stems"] += stems
@@ -136,6 +162,7 @@ def buckets(farm=None):
 				"plannedStems": sum(ln["plannedStems"] for ln in o["lines"]),
 				"harvestedStems": sum(ln["harvestedStems"] for ln in o["lines"]),
 				"receivedStems": sum(ln["receivedStems"] for ln in o["lines"]),
+				"hub": hubs.get(name) or "",
 				"lines": o["lines"],
 				"buckets": bs,
 			}
