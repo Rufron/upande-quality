@@ -1858,10 +1858,12 @@ def createShelvingEntry():
 			if result["passed"]:
 				other_shelves = frappe.get_all(
 					"Shelf Item",
-					filters={
-						"bucket_id": bucket_id,
-						"parent": ["!=", shelf_id],  # Exclude current shelf
-					},
+					filters=[
+						["bucket_id", "=", bucket_id],
+						["parent", "!=", shelf_id],  # Exclude current shelf
+						# a row released from Stock Visibility (parent "<shelf>~released") is on no shelf
+						["parent", "not like", "%~released"],
+					],
 					fields=["name", "parent"],
 				)
 
@@ -1913,7 +1915,12 @@ def createShelvingEntry():
 		# and the latest receiving can be another farm's, another variety's.
 		transfer = frappe.get_all(
 			"Pick List Item",
-			filters={"bucket": bucket_id, "parenttype": "Order Pick List", "issued": 0},
+			filters={
+				"bucket": bucket_id,
+				"parenttype": "Order Pick List",
+				"issued": 0,
+				"parent": ["not like", "%~released"],
+			},
 			or_filters={"awaiting_transfer": 1, "loaded_in_trolley": 1, "in_transit": 1},
 			fields=["parent", "item_code", "stem_length", "source_warehouse", "warehouse", "creation"],
 			order_by="creation desc",
@@ -2024,7 +2031,8 @@ def createShelvingEntry():
 			return
 		rows = frappe.get_all(
 			"Pick List Item",
-			filters={"bucket": bucket_id},
+			# a row released from Stock Visibility (parent "<opl>~released") is on no pick list
+			filters={"bucket": bucket_id, "parent": ["not like", "%~released"]},
 			fields=["name", "parent"],
 		)
 		from upande_packhouse.roses_warehouse_map import source_warehouse_for_farm
@@ -2157,7 +2165,7 @@ def createShelvingEntry():
 				"""
                 SELECT DISTINCT parent
                 FROM `tabPick List Item`
-                WHERE bucket = %s
+                WHERE bucket = %s AND parent NOT LIKE '%%~released'
             """,
 				bucket_id,
 				as_dict=True,
@@ -16337,7 +16345,8 @@ def syncStockTakeBuckets():
 		if real_buckets:
 			shelf_items = frappe.get_all(
 				"Shelf Item",
-				filters={"bucket_id": ["in", list(real_buckets)]},
+				# a row released from Stock Visibility (parent "<shelf>~released") is on no shelf
+				filters={"bucket_id": ["in", list(real_buckets)], "parent": ["not like", "%~released"]},
 				fields=["bucket_id", "parent", "variety", "stem_length", "harvest_date", "stem_qty"],
 			)
 			# Stems in each shelved bucket: all of its Shelf Item rows together.
