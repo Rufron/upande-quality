@@ -1766,6 +1766,19 @@ def createShelvingEntry():
 				result["reason"] = "sea_freight"
 				result["message"] = sea_freight
 
+		# a Quality B bucket coming to its sales farm is marked arrived there, never shelved
+		if result["passed"]:
+			try:
+				from upande_packhouse.quality_b import shelving_block as quality_b_block
+			except ImportError:  # an upande_packhouse without it
+				quality_b_block = None
+			at = frappe.db.get_value("Shelf", data.get("shelf_id"), "farm") or data.get("farm")
+			quality_b = quality_b_block(data.get("bucket_id"), at) if quality_b_block else None
+			if quality_b:
+				result["passed"] = False
+				result["reason"] = "quality_b"
+				result["message"] = quality_b
+
 		# If prelim validation passed → load/create shelf
 		if result["passed"]:
 			shelf_id = data.get("shelf_id")
@@ -16789,9 +16802,11 @@ def getNotReceivedBuckets():
 def _received_not_shelved_buckets(day, scope):
 	"""Buckets received (Receiving / Late Receipt) on `day` that were never shelved after it.
 
-	A bucket counts while, since its last receipt of the day, it has no Shelving Log
-	"Shelved" row, sits on no shelf, and has no other stock entry (harvested again,
-	quarantined, transferred, issued, graded or discarded all move it on). Stems are
+	A bucket counts while, since its last receipt of the day, it was never shelved (no
+	Shelving Log row -- whatever its reason now: a bucket taken off its shelf onto a
+	trolley or truck reads "Transferred (Trolley/Truck)", but it was shelved), sits on no
+	shelf, and has no other stock entry (harvested again, quarantined, transferred,
+	issued, graded or discarded all move it on). Stems are
 	what its receipts of that harvest round brought in. `scope` is a list of farms
 	(the receiving farm), or None for every farm."""
 	receipt_types = "('Receiving', 'Late Receipt')"
@@ -16815,7 +16830,7 @@ def _received_not_shelved_buckets(day, scope):
 		"  ) AS x"
 		"  WHERE NOT EXISTS ("
 		"   SELECT 1 FROM `tabShelving Log` l"
-		"   WHERE l.bucket_id = x.bucket AND l.reason = 'Shelved' AND l.shelved_on >= x.last_received)"
+		"   WHERE l.bucket_id = x.bucket AND l.shelved_on >= x.last_received)"
 		"  AND NOT EXISTS (SELECT 1 FROM `tabShelf Item` si WHERE si.bucket_id = x.bucket)"
 		"  AND NOT EXISTS ("
 		"   SELECT 1 FROM `tabStock Entry` n"

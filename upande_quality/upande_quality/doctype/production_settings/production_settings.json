@@ -49,6 +49,8 @@
   "quality_b_packing_teams",
   "quality_b_issue_any_bucket",
   "quality_b_match_stem_length",
+  "quality_b_auto_submit",
+  "quality_b_sales_farm",
   "packhouse_tab",
   "issuing_packing_section",
   "allow_partial_packing",
@@ -529,13 +531,25 @@
    "fieldname": "quality_b_match_stem_length",
    "fieldtype": "Check",
    "label": "Same Stem Length Too"
+  },
+  {
+   "fieldname": "quality_b_auto_submit",
+   "fieldtype": "Check",
+   "default": "0",
+   "label": "Submit Webstore Orders When Placed"
+  },
+  {
+   "fieldname": "quality_b_sales_farm",
+   "fieldtype": "Link",
+   "options": "Farm",
+   "label": "Quality B Sales Farm"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-03 13:45:00.000000",
+ "modified": "2026-12-05 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
