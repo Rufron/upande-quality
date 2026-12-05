@@ -16802,9 +16802,11 @@ def getNotReceivedBuckets():
 def _received_not_shelved_buckets(day, scope):
 	"""Buckets received (Receiving / Late Receipt) on `day` that were never shelved after it.
 
-	A bucket counts while, since its last receipt of the day, it has no Shelving Log
-	"Shelved" row, sits on no shelf, and has no other stock entry (harvested again,
-	quarantined, transferred, issued, graded or discarded all move it on). Stems are
+	A bucket counts while, since its last receipt of the day, it was never shelved (no
+	Shelving Log row -- whatever its reason now: a bucket taken off its shelf onto a
+	trolley or truck reads "Transferred (Trolley/Truck)", but it was shelved), sits on no
+	shelf, and has no other stock entry (harvested again, quarantined, transferred,
+	issued, graded or discarded all move it on). Stems are
 	what its receipts of that harvest round brought in. `scope` is a list of farms
 	(the receiving farm), or None for every farm."""
 	receipt_types = "('Receiving', 'Late Receipt')"
@@ -16828,7 +16830,7 @@ def _received_not_shelved_buckets(day, scope):
 		"  ) AS x"
 		"  WHERE NOT EXISTS ("
 		"   SELECT 1 FROM `tabShelving Log` l"
-		"   WHERE l.bucket_id = x.bucket AND l.reason = 'Shelved' AND l.shelved_on >= x.last_received)"
+		"   WHERE l.bucket_id = x.bucket AND l.shelved_on >= x.last_received)"
 		"  AND NOT EXISTS (SELECT 1 FROM `tabShelf Item` si WHERE si.bucket_id = x.bucket)"
 		"  AND NOT EXISTS ("
 		"   SELECT 1 FROM `tabStock Entry` n"
