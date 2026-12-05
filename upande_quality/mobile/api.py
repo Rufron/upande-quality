@@ -1766,6 +1766,19 @@ def createShelvingEntry():
 				result["reason"] = "sea_freight"
 				result["message"] = sea_freight
 
+		# a Quality B bucket coming to its sales farm is marked arrived there, never shelved
+		if result["passed"]:
+			try:
+				from upande_packhouse.quality_b import shelving_block as quality_b_block
+			except ImportError:  # an upande_packhouse without it
+				quality_b_block = None
+			at = frappe.db.get_value("Shelf", data.get("shelf_id"), "farm") or data.get("farm")
+			quality_b = quality_b_block(data.get("bucket_id"), at) if quality_b_block else None
+			if quality_b:
+				result["passed"] = False
+				result["reason"] = "quality_b"
+				result["message"] = quality_b
+
 		# If prelim validation passed → load/create shelf
 		if result["passed"]:
 			shelf_id = data.get("shelf_id")
