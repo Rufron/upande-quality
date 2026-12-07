@@ -68,11 +68,12 @@
   "sales_farms",
   "column_break_jthd",
   "show_unscheduled_in_bucket_requests",
-  "group_bucket_requests_by_team",
   "allow_hub_shelving_without_transfer",
   "allow_shelving_in_transit",
   "min_buckets_per_trip",
+  "group_bucket_requests_by_team",
   "group_bucket_requests_by_order",
+  "group_bucket_requests_by_variety",
   "auto_transfer_section",
   "auto_remote_transfer_scheduling",
   "column_break_fgfp",
@@ -274,7 +275,7 @@
   {
    "fieldname": "group_bucket_requests_by_team",
    "fieldtype": "Check",
-   "label": "Group Bucket Requests by Team",
+   "label": "Group App Bucket Requests by Team",
    "default": "0"
   },
   {
@@ -282,6 +283,12 @@
    "fieldname": "group_bucket_requests_by_order",
    "fieldtype": "Check",
    "label": "Group App Bucket Requests by Order"
+  },
+  {
+   "default": "0",
+   "fieldname": "group_bucket_requests_by_variety",
+   "fieldtype": "Check",
+   "label": "Group App Bucket Requests by Variety"
   },
   {
    "fieldname": "auto_transfer_section",
@@ -549,7 +556,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-05 18:00:00.000000",
+ "modified": "2026-12-08 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
