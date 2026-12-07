@@ -13,8 +13,9 @@ class TestGradeBDue(unittest.TestCase):
 		with mock.patch.object(grade_b, "grade_b_age_days", return_value=age):
 			return grade_b.is_due(add_days(now_datetime(), -days_ago))
 
-	def test_not_due_before_the_age(self):
-		self.assertFalse(self._due(2, 3))
+	def test_due_the_day_it_moves(self):
+		# the Quality B days are spent before the bucket goes onto a Discard Request (discard.py)
+		self.assertTrue(self._due(0, 3))
 
 	def test_due_on_the_age(self):
 		self.assertTrue(self._due(3, 3))

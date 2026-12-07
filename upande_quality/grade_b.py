@@ -1,14 +1,17 @@
 """Grade B holding for approved Discard Requests.
 
-When a Discard Request is submitted (approved), each bucket's stems move from the warehouse they
-were received into to the farm's "<Farm> Grade B" warehouse. The shelf is NOT touched: the bucket
-stays on its shelf until the final discard. The bucket only reaches the quality app's discard list
-once Production Settings > Grade B Discard Age (days) has passed since the move; the final discard
-then takes the stems out of Grade B into Rejects.
+The Quality B days come BEFORE the request: a bucket only goes onto a Discard Request once it is older than
+its discard age + Production Settings > Grade B Discard Age (upande_quality/discard.py; 6 + 1 = older than 7
+days). Between the two it is Quality B stock on its shelf.
+
+When a Discard Request is submitted (approved), each bucket's stems move from the warehouse they were received
+into to the farm's "<Farm> Grade B" warehouse, and the bucket is on the quality app's discard list at once: its
+Quality B days have already passed. The shelf is NOT touched: the bucket stays on its shelf until the final
+discard, which takes the stems out of Grade B into Rejects.
 """
 
 import frappe
-from frappe.utils import add_days, cint, flt, get_datetime, now_datetime
+from frappe.utils import cint, flt, get_datetime, now_datetime
 
 ENTRY_TYPE = "Grade B Transfer"
 
@@ -38,6 +41,14 @@ def grade_b_age_days():
 	return cint(row[0][0])
 
 
+def grade_b_days():
+	"""Production Settings > Grade B Discard Age, read fresh each time (it can change any time); 0 when blank."""
+	row = frappe.db.sql(
+		"SELECT value FROM tabSingles WHERE doctype = 'Production Settings' AND field = 'grade_b_discard_age'"
+	)
+	return cint(row[0][0]) if row and row[0][0] not in (None, "") else 0
+
+
 def grade_b_warehouse(farm, company):
 	"""'<Farm> Grade B - <abbr>', created on first use."""
 	abbr = frappe.get_cached_value("Company", company, "abbr")
@@ -58,12 +69,13 @@ def grade_b_warehouse(farm, company):
 
 
 def due_on(moved_on):
-	"""Date from which a bucket moved to Grade B at `moved_on` may be discarded."""
-	return add_days(get_datetime(moved_on).date(), grade_b_age_days())
+	"""Date from which a bucket moved to Grade B at `moved_on` may be discarded: the day it moved. Its Quality B days
+	were spent before it went onto the request (discard.py)."""
+	return get_datetime(moved_on).date() if moved_on else now_datetime().date()
 
 
 def is_due(moved_on):
-	return not moved_on or due_on(moved_on) <= now_datetime().date()
+	return True
 
 
 def _latest_receiving(bucket_id):
@@ -173,7 +185,7 @@ def _move_bucket(row, company, farm):
 			"grade_b_warehouse": target,
 			"grade_b_entry": se.name,
 			"in_grade_b": 1,
-			"ready_for_discard": 1 if grade_b_age_days() == 0 else 0,
+			"ready_for_discard": 1,
 		},
 		update_modified=False,
 	)
@@ -212,7 +224,7 @@ def move_to_grade_b(doc, method=None):
 def grade_b_flags(row):
 	"""(in_grade_b, ready_for_discard) for a Discard Request Bucket row, as 0/1.
 	in_grade_b: moved to the Grade B warehouse and not discarded since.
-	ready_for_discard: not discarded, and either never moved to Grade B or past the Grade B age."""
+	ready_for_discard: not discarded (its Quality B days were spent before it went onto the request)."""
 	if row.get("discarded"):
 		return 0, 0
 	if not row.get("grade_b_entry"):

@@ -16,7 +16,7 @@ def _shelf(bucket, since, variety="Mirabel"):
 
 
 class TestShelfBuckets(unittest.TestCase):
-	def _run(self, shelf_rows, allocations, age=6, processed=()):
+	def _run(self, shelf_rows, allocations, age=6, processed=(), quality_b=0):
 		resolver = lambda _item=None: age  # noqa: E731
 
 		def sql(query, *a, **k):
@@ -31,27 +31,40 @@ class TestShelfBuckets(unittest.TestCase):
 			patch.object(discard, "frappe", fake),
 			patch.object(discard, "discard_age_resolver", return_value=resolver),
 			patch.object(discard, "nowdate", return_value="2026-11-11"),
+			patch.object(discard, "grade_b_days", return_value=quality_b),
 		):
 			return discard.shelf_buckets(["Karen"])
 
 	def test_old_enough_and_free_is_discardable(self):
-		out = self._run([_shelf("a1", "2026-11-05")], [])
+		out = self._run([_shelf("a1", "2026-11-04")], [])
 		self.assertTrue(out["A1"].discardable)
-		self.assertEqual(out["A1"].age_days, 6)
+		self.assertEqual(out["A1"].age_days, 7)
+
+	def test_at_the_discard_age_is_not_yet(self):
+		# 6 days old at a 6-day discard age is not older than it
+		self.assertFalse(self._run([_shelf("a6", "2026-11-05")], [])["A6"].discardable)
+
+	def test_quality_b_days_come_first(self):
+		# discard age 6 + Quality B 1: older than 7 days
+		self.assertFalse(self._run([_shelf("q7", "2026-11-04")], [], quality_b=1)["Q7"].discardable)
+		self.assertTrue(self._run([_shelf("q8", "2026-11-03")], [], quality_b=1)["Q8"].discardable)
+		# discard age 5 + Quality B 1: older than 6 days
+		self.assertFalse(self._run([_shelf("f6", "2026-11-05")], [], age=5, quality_b=1)["F6"].discardable)
+		self.assertTrue(self._run([_shelf("f7", "2026-11-04")], [], age=5, quality_b=1)["F7"].discardable)
 
 	def test_too_young_is_not(self):
 		self.assertFalse(self._run([_shelf("a1", "2026-11-06")], [])["A1"].discardable)
 
 	def test_allocation_for_current_harvest_blocks_even_partly(self):
 		out = self._run(
-			[_shelf("X03UBD", "2026-11-05")], [{"bucket_id": "x03ubd", "harvest_date": "2026-11-05"}]
+			[_shelf("X03UBD", "2026-11-04")], [{"bucket_id": "x03ubd", "harvest_date": "2026-11-04"}]
 		)
 		self.assertTrue(out["X03UBD"].allocated)
 		self.assertFalse(out["X03UBD"].discardable)
 
 	def test_allocation_from_an_earlier_harvest_is_ignored(self):
 		out = self._run(
-			[_shelf("37X52V", "2026-11-05")], [{"bucket_id": "37X52V", "harvest_date": "2026-10-27"}]
+			[_shelf("37X52V", "2026-11-04")], [{"bucket_id": "37X52V", "harvest_date": "2026-10-27"}]
 		)
 		self.assertFalse(out["37X52V"].allocated)
 		self.assertTrue(out["37X52V"].discardable)
@@ -63,11 +76,11 @@ class TestShelfBuckets(unittest.TestCase):
 
 	def test_allocation_to_a_past_due_order_does_not_hold(self):
 		out = self._run(
-			[_shelf("P1", "2026-11-05")],
+			[_shelf("P1", "2026-11-04")],
 			[
 				{
 					"bucket_id": "p1",
-					"harvest_date": "2026-11-05",
+					"harvest_date": "2026-11-04",
 					"sales_order": "SO-1",
 					"sales_order_item": "soi1",
 					"delivery_date": "2026-11-09",
@@ -80,11 +93,11 @@ class TestShelfBuckets(unittest.TestCase):
 
 	def test_past_due_order_still_holds_once_issued_or_boxed(self):
 		out = self._run(
-			[_shelf("P2", "2026-11-05")],
+			[_shelf("P2", "2026-11-04")],
 			[
 				{
 					"bucket_id": "p2",
-					"harvest_date": "2026-11-05",
+					"harvest_date": "2026-11-04",
 					"sales_order": "SO-2",
 					"sales_order_item": "soi2",
 					"delivery_date": "2026-11-09",
@@ -97,11 +110,11 @@ class TestShelfBuckets(unittest.TestCase):
 
 	def test_order_not_yet_due_holds(self):
 		out = self._run(
-			[_shelf("P3", "2026-11-05")],
+			[_shelf("P3", "2026-11-04")],
 			[
 				{
 					"bucket_id": "p3",
-					"harvest_date": "2026-11-05",
+					"harvest_date": "2026-11-04",
 					"sales_order": "SO-3",
 					"sales_order_item": "soi3",
 					"delivery_date": "2026-11-11",

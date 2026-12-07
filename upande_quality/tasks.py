@@ -35,7 +35,10 @@ def auto_discard_request():
 		# for its variety, nothing of its current harvest allocated. Every such bucket is listed each night,
 		# even when an earlier request listed it, so each day's request is complete on its own; only a bucket
 		# already on a request made today is skipped, so a second run the same day adds nothing twice.
-		discard_age = discard_age_resolver()()  # the default, recorded on the request
+		from upande_quality.grade_b import grade_b_days
+
+		# the default cut-off, recorded on the request: discard age + Grade B days (a bucket must be older)
+		discard_age = discard_age_resolver()() + grade_b_days()
 		today_date = today()
 		run_user = frappe.session.user
 		listed = listed_today()

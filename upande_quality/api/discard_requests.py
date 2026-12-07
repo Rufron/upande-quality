@@ -282,7 +282,8 @@ def _candidates(farms, varieties, lengths, item_groups, coldrooms, age_threshold
 		elif b.allocated:
 			left["allocated"] += 1
 		# shortcut: age is whole days (date of harvest / shelving), so an "Hours" threshold rounds to days.
-		elif b.age_days < (t if age_threshold not in (None, "") else b.discard_age):
+		# A typed threshold replaces the rule; else the bucket must be older than discard age + Grade B days.
+		elif (b.age_days < t) if age_threshold not in (None, "") else not b.age_days > b.discard_after:
 			left["too_young"] += 1
 		elif rooms and _location(b.greenhouse) not in rooms and (b.warehouse or "") not in coldrooms:
 			left["other_cold_room"] += 1
