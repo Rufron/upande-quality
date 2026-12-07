@@ -172,3 +172,22 @@ frappe.ui.form.on("Production Settings", {
 			);
 	},
 });
+
+// Bucket Requests groups one way only: ticking one grouping unticks the others.
+(() => {
+	const groupings = [
+		"group_bucket_requests_by_team",
+		"group_bucket_requests_by_order",
+		"group_bucket_requests_by_variety",
+	];
+	const handlers = {};
+	for (const field of groupings) {
+		handlers[field] = (frm) => {
+			if (!frm.doc[field]) return;
+			for (const other of groupings) {
+				if (other !== field && frm.doc[other]) frm.set_value(other, 0);
+			}
+		};
+	}
+	frappe.ui.form.on("Production Settings", handlers);
+})();

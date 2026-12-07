@@ -2984,6 +2984,14 @@ def _shelf_sort_key(shelf):
 	return (0, m.group(1), int(m.group(2)), m.group(3))
 
 
+def _bucket_request_grouping():
+	from upande_quality.upande_quality.doctype.production_settings.production_settings import (
+		bucket_request_grouping,
+	)
+
+	return bucket_request_grouping()
+
+
 def _quality_b_sql(alias="opl"):
 	"""SQL true for a Quality B pick list: it is submitted when it is made, yet its remote buckets still wait
 	at their farm for whichever truck collects them."""
@@ -3414,9 +3422,16 @@ def fetchAllocatedBuckets():
 					):
 						if _row_farm(r) == farm_name:
 							moved_opls.add(r.parent)
+				# Quality B: no truck is planned for it, so the trip rule above never brings it in. Its
+				# remote buckets are sent whatever its delivery date (webstore orders are placed days
+				# ahead), until it is due -- the farm loads them onto the truck that collects there.
+				qb_open = set(_quality_b_opls(list(opl_map)))
 				kept = {}
 				for n in opl_map:
 					so = opl_map[n].get("sales_order")
+					if n in qb_open and so not in past_so:
+						kept[n] = opl_map[n]
+						continue
 					if so in past_so and n not in on_trip:
 						continue
 					if so in overdue and n not in moved_opls:
@@ -4855,7 +4870,7 @@ def _discard_request_groups(farm, requests):
 		elif b.allocated:
 			item["blocked_reason"] = "Allocated to an order"
 		elif not b.discardable:
-			item["blocked_reason"] = "Re-harvested, the new flowers are not old enough"
+			item["blocked_reason"] = "Not old enough to discard yet"
 		else:
 			item["shelf"] = b.shelf  # where it is now, in case it was moved
 		items.setdefault(r.parent, []).append(item)
@@ -5135,14 +5150,12 @@ def getFarmPlannedTrips():
 				"show_unscheduled": frappe.utils.cint(
 					frappe.get_cached_doc("Production Settings").get("show_unscheduled_in_bucket_requests")
 				),
-				# On: a trip's buckets are listed per order (varieties grouped under it).
-				"group_by_order": frappe.utils.cint(
-					frappe.get_cached_doc("Production Settings").get("group_bucket_requests_by_order")
-				),
-				# On: the orders are listed under the packing team they are for.
-				"group_by_team": frappe.utils.cint(
-					frappe.get_cached_doc("Production Settings").get("group_bucket_requests_by_team")
-				),
+				# One grouping (Production Settings ticks one): 'team' -- each team's orders in packing
+				# sequence; 'order' -- per order; 'variety' -- per variety. The two flags carry the
+				# same choice to app builds that read them.
+				"group_by": _bucket_request_grouping(),
+				"group_by_order": int(_bucket_request_grouping() in ("order", "team")),
+				"group_by_team": int(_bucket_request_grouping() == "team"),
 				"opl_states": opl_states,
 			}
 		else:
@@ -5481,14 +5494,12 @@ def getFarmPlannedTrips():
 				"show_unscheduled": frappe.utils.cint(
 					frappe.get_cached_doc("Production Settings").get("show_unscheduled_in_bucket_requests")
 				),
-				# On: a trip's buckets are listed per order (varieties grouped under it).
-				"group_by_order": frappe.utils.cint(
-					frappe.get_cached_doc("Production Settings").get("group_bucket_requests_by_order")
-				),
-				# On: the orders are listed under the packing team they are for.
-				"group_by_team": frappe.utils.cint(
-					frappe.get_cached_doc("Production Settings").get("group_bucket_requests_by_team")
-				),
+				# One grouping (Production Settings ticks one): 'team' -- each team's orders in packing
+				# sequence; 'order' -- per order; 'variety' -- per variety. The two flags carry the
+				# same choice to app builds that read them.
+				"group_by": _bucket_request_grouping(),
+				"group_by_order": int(_bucket_request_grouping() in ("order", "team")),
+				"group_by_team": int(_bucket_request_grouping() == "team"),
 				"opl_states": opl_states,
 			}
 
@@ -5528,13 +5539,20 @@ def getInTransitBuckets():
 			r.farm for r in (ps.get("shelf_locations") or []) if r.enabled and r.sales_shelf and r.farm
 		}
 		sales_farms |= {r.farm for r in ps.get("sales_farms") or [] if r.farm}
+		# At the hub but not shelved yet: its arrival stamp (a trolley scanned in, or the truck
+		# stamped arrived there).
+		arrived_sql = (
+			"(pli.arrived_at IS NOT NULL)" if frappe.db.has_column("Pick List Item", "arrived_at") else "0"
+		)
 		rows = frappe.db.sql(
 			"""
             SELECT pli.parent AS opl_name, pli.bucket AS bucket_id,
                    pli.item_name AS variety, pli.item_code AS item_code,
                    pli.stem_length AS stem_length, pli.stock_qty AS stems,
                    pli.transit_truck AS truck, pli.shelf AS shelf,
-                   pli.shelved AS shelved, pli.issued AS issued,
+                   pli.shelved AS shelved, pli.issued AS issued, """
+			+ arrived_sql
+			+ """ AS arrived,
                    opl.order_name AS order_name, opl.customer AS customer,
                    opl.farm AS farm, opl.creation AS created,
                    so.delivery_date AS delivery_date, """
@@ -5547,8 +5565,12 @@ def getInTransitBuckets():
             INNER JOIN `tabPick List Item` pli
                 ON pli.parent = opl.name AND pli.parenttype = 'Order Pick List'
             WHERE so.delivery_date BETWEEN %(f)s AND %(t)s
-              AND pli.transit_truck IS NOT NULL AND pli.transit_truck != ''
-              AND (pli.in_transit = 1 OR pli.shelved = 1 OR pli.issued = 1)
+              AND ((pli.transit_truck IS NOT NULL AND pli.transit_truck != ''
+                    AND (pli.in_transit = 1 OR pli.shelved = 1 OR pli.issued = 1))
+                   -- scanned in off its trolley at the hub, whatever truck it came on
+                   OR """
+			+ arrived_sql
+			+ """)
               AND COALESCE(NULLIF(pli.farm, ''),
                            SUBSTRING_INDEX(COALESCE(NULLIF(pli.source_warehouse, ''), pli.warehouse), ' ', 1),
                            '') NOT IN %(sales_farms)s
@@ -5599,12 +5621,14 @@ def getInTransitBuckets():
 						"shelf": r.get("shelf"),
 						"shelved": 0,
 						"issued": 0,
+						"arrived": 0,
 					}
 					seen[key] = b
 					grp["buckets"] = grp["buckets"] + [b]
 				b["stems"] = (b["stems"] or 0) + (r.get("stems") or 0)
 				b["shelved"] = 1 if (b["shelved"] or r.get("shelved")) else 0
 				b["issued"] = 1 if (b["issued"] or r.get("issued")) else 0
+				b["arrived"] = 1 if (b["arrived"] or r.get("arrived") or b["shelved"]) else 0
 				b["shelf"] = b["shelf"] or r.get("shelf")
 			i = i + 1
 
@@ -5618,6 +5642,7 @@ def getInTransitBuckets():
 			g["total"] = len(ids)
 			g["shelved_count"] = len({str(b["bucket_id"]).upper() for b in g["buckets"] if b["shelved"]})
 			g["issued_count"] = len({str(b["bucket_id"]).upper() for b in g["buckets"] if b["issued"]})
+			g["arrived_count"] = len({str(b["bucket_id"]).upper() for b in g["buckets"] if b["arrived"]})
 			groups = groups + [g]
 			j = j + 1
 

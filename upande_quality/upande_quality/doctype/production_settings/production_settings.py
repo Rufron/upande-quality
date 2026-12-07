@@ -5,8 +5,31 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import flt
 
+GROUPINGS = (
+	("group_bucket_requests_by_team", "team"),
+	("group_bucket_requests_by_order", "order"),
+	("group_bucket_requests_by_variety", "variety"),
+)
+
+
+def bucket_request_grouping(doc=None):
+	"""How the app's Bucket Requests groups a trip's buckets: 'team', 'order' or 'variety' --
+	the one ticked in Production Settings; none ticked is 'variety'."""
+	doc = doc or frappe.get_cached_doc("Production Settings")
+	for field, mode in GROUPINGS:
+		if frappe.utils.cint(doc.get(field)):
+			return mode
+	return "variety"
+
 
 class ProductionSettings(Document):
+	def _check_bucket_request_grouping(self):
+		ticked = [self.meta.get_label(f) for f, _m in GROUPINGS if frappe.utils.cint(self.get(f))]
+		if len(ticked) > 1:
+			frappe.throw(
+				frappe._("Bucket Requests groups one way only: tick one of {0}.").format(", ".join(ticked))
+			)
+
 	def validate(self):
 		seen = set()
 		for row in self.get("sales_farms") or []:
@@ -18,6 +41,7 @@ class ProductionSettings(Document):
 				)
 			seen.add(row.farm)
 		self._check_discard_age_varieties()
+		self._check_bucket_request_grouping()
 		for row in self.get("head_size_mandatory_for") or []:
 			if not row.item_group and not row.variety:
 				frappe.throw(

@@ -2,9 +2,11 @@
 Request form's Fetch Buckets and the dashboard (api/discard_requests.py) and the app's discard list (mobile/api.py),
 so a request and the app always agree.
 
-A bucket is discardable when it is on a shelf, is at least its discard age (days since its latest Harvesting entry,
-else since it was shelved; the age comes from the variety, its item group or Production Settings), and none of the
-stems of its current harvest are allocated. Partly allocated buckets are not discardable.
+A bucket is discardable when it is on a shelf, is OLDER than its discard age + Production Settings > Grade B Discard
+Age (days since its latest Harvesting entry, else since it was shelved; the discard age comes from the variety, its
+item group or Production Settings; both are read each time, as they can change any time), and none of the stems of
+its current harvest are allocated. Partly allocated buckets are not discardable. Discard age 6 + Grade B 1: older
+than 7 days; 5 + 1: older than 6 days. Until then the bucket is Quality B stock.
 
 An allocation to an order whose delivery date has passed does not hold a bucket back, unless the bucket was issued
 or packed into a box label for that order. When a request listing such a bucket is submitted, that allocation is
@@ -14,6 +16,7 @@ import frappe
 from frappe import _
 from frappe.utils import date_diff, getdate, nowdate
 
+from upande_quality.grade_b import grade_b_days
 from upande_quality.upande_quality.doctype.production_settings.production_settings import (
 	discard_age_resolver,
 )
@@ -48,6 +51,7 @@ def shelf_buckets(farms=None):
 		as_dict=True,
 	)
 	age_for = discard_age_resolver()
+	quality_b_days = grade_b_days()
 	today = getdate(nowdate())
 	out = {}
 	for r in rows:
@@ -56,6 +60,7 @@ def shelf_buckets(farms=None):
 			continue  # no date to age from, or an older line of a bucket shelved twice
 		r.age_days = date_diff(today, r.since)
 		r.discard_age = age_for(r.variety)
+		r.discard_after = r.discard_age + quality_b_days
 		r.allocated = False
 		r.past_due = []
 		out[key] = r
@@ -84,7 +89,7 @@ def shelf_buckets(farms=None):
 	_held_by_processed(out)
 
 	for b in out.values():
-		b.discardable = not b.allocated and b.age_days >= b.discard_age
+		b.discardable = not b.allocated and b.age_days > b.discard_after
 	return out
 
 
