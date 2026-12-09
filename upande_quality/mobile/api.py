@@ -808,7 +808,7 @@ def createDiscardEntry():
 		so a listed bucket may have been allocated afterwards — never discard it."""
 		from upande_quality.discard import shelf_buckets
 
-		b = shelf_buckets([farm] if farm else None).get(str(bucket_id or "").upper())
+		b = shelf_buckets([farm] if farm else None, [bucket_id]).get(str(bucket_id or "").upper())
 		return bool(b and b.allocated)
 
 	# ---------------------------------------------------------
@@ -4869,9 +4869,8 @@ def _discard_request_groups(farm, requests):
 			item["blocked_reason"] = "In Grade B until " + str(grade_b.due_on(r.grade_b_moved_on))
 		elif b.allocated:
 			item["blocked_reason"] = "Allocated to an order"
-		elif not b.discardable:
-			item["blocked_reason"] = "Not old enough to discard yet"
 		else:
+			# On an approved request: discarded whatever its age, as createDiscardEntry does.
 			item["shelf"] = b.shelf  # where it is now, in case it was moved
 		items.setdefault(r.parent, []).append(item)
 
