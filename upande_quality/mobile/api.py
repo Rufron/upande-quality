@@ -340,8 +340,18 @@ def _bucket_session_entries(bucket_id, window_days=5):
 		(r for r in rows if r.stock_entry_type in ("Grading", "Receiving", "Late Receipt")), rows[0]
 	)
 	variety = variety_of.get(anchor.name, "")
+	# The round starts after the receiving before this round's own: a bucket refilled with the same variety
+	# within the window would otherwise pull the previous round's harvests in (and a correction rewrite them).
+	receivings = [r for r in rows if r.stock_entry_type in ("Receiving", "Late Receipt")]
+	if receivings and receivings[0].creation < anchor.creation:
+		# the anchor (a grading) is of a round not received yet: the latest receiving is the previous round's
+		previous = receivings[0].creation
+	else:
+		previous = receivings[1].creation if len(receivings) > 1 else None
 	out = []
 	for r in rows:
+		if previous and r.creation <= previous:
+			continue
 		if abs(frappe.utils.date_diff(anchor.posting_date, r.posting_date)) > window_days:
 			continue
 		v = variety_of.get(r.name, "")
@@ -628,6 +638,53 @@ def correctDetails():
 									frappe.db.set_value("Shelf Item", si["name"], updates)
 									log.append("Shelf Item " + si["name"] + " updated")
 
+							# Allocation record of this round (Bucket Allocation Status, harvested in the round): its
+							# variety and length follow the correction, as the shelf row does.
+							bas_updates = {}
+							if new_variety:
+								bas_updates["item_code"] = new_variety
+							if new_stem_length:
+								bas_updates["stem_length"] = new_stem_length
+							if bas_updates:
+								for bas in frappe.get_all(
+									"Bucket Allocation Status",
+									filters={
+										"bucket_id": canonical_bucket,
+										"harvest_date": [">=", narrow_date],
+									},
+									pluck="name",
+								):
+									frappe.db.set_value("Bucket Allocation Status", bas, bas_updates)
+									log.append("Bucket Allocation Status " + bas + " updated")
+
+							# Shelving Log: the bucket's shelvings since this fill was received. The journey's
+							# "Shelved" step reads them, so a rescan showed the details from before the correction.
+							since = (
+								frappe.db.get_value("Stock Entry", receive_ses[0]["name"], "creation")
+								if receive_ses
+								else None
+							)
+							if since:
+								log_updates = {}
+								if new_variety:
+									log_updates["variety"] = new_variety
+								if new_stem_length:
+									log_updates["stem_length"] = new_stem_length
+								if new_greenhouse:
+									log_updates["greenhouse"] = new_greenhouse
+								if new_cut_stage:
+									log_updates["cut_stage"] = new_cut_stage
+								for lg in frappe.get_all(
+									"Shelving Log",
+									filters={"bucket_id": canonical_bucket, "creation": [">=", since]},
+									pluck="name",
+								):
+									if log_updates:
+										frappe.db.set_value(
+											"Shelving Log", lg, log_updates, update_modified=False
+										)
+										log.append("Shelving Log " + lg + " updated")
+
 							frappe.db.commit()
 							frappe.response["data"] = {
 								"status": "success",
@@ -798,18 +855,6 @@ def createDiscardEntry():
 				return True
 			i = i + 1
 		return False
-
-	# ---------------------------------------------------------
-	# CHECK IF BUCKET IS ALLOCATED TO AN ORDER
-	# ---------------------------------------------------------
-	def is_bucket_allocated(bucket_id):
-		"""True if stems of the bucket's current harvest are allocated to an order that still holds it (the
-		shared rule in upande_quality/discard.py). Hard backstop: a discard request is a fetch-time snapshot,
-		so a listed bucket may have been allocated afterwards — never discard it."""
-		from upande_quality.discard import shelf_buckets
-
-		b = shelf_buckets([farm] if farm else None).get(str(bucket_id or "").upper())
-		return bool(b and b.allocated)
 
 	# ---------------------------------------------------------
 	# SET FIELD ONLY IF IT EXISTS ON THE DOCTYPE
@@ -987,20 +1032,10 @@ def createDiscardEntry():
 			bypass = False
 			done = False
 
-			# When the discard comes via the discard list, authorise the bypass by
-			# verifying the bucket is actually on an Approved Discard Request — and
-			# hard-block it if it has since been allocated (the list is a fetch-time
-			# snapshot, so a bucket can be allocated after the request was built).
+			# Discard-list scan: a bucket on an approved Discard Request is discarded, whatever its age,
+			# allocation or shelf.
 			if from_discard_request:
-				if is_bucket_allocated(bucket_id):
-					frappe.response["data"] = {
-						"status": "failed",
-						"reason": "bucket_allocated",
-						"message": "This bucket has been allocated to an order and can no longer be discarded.",
-						"payload": {"bucket_id": bucket_id},
-					}
-					done = True
-				elif is_in_approved_discard_request(bucket_id, farm):
+				if is_in_approved_discard_request(bucket_id, farm):
 					bypass = True
 				else:
 					frappe.response["data"] = {
@@ -1092,6 +1127,21 @@ def createDiscardEntry():
 
 							# Flag the bucket discarded on every Discard Request that lists it
 							mark_discarded_on_requests(bucket_id)
+
+							# A bucket reported missing and discarded since: its replacement records are closed
+							try:
+								from upande_packhouse.api.bucket_replacement import mark_found
+
+								mark_found(
+									bucket_id,
+									resolution=f"Discarded ({result.get('discard_entry')})",
+									since=receiving_doc.creation,
+									status="Discarded",
+								)
+							except Exception:
+								frappe.log_error(
+									"Close replacement on discard failed", frappe.get_traceback()
+								)
 
 							success_message = f"Bucket {bucket_id} discarded successfully. Age: {age_days} days, Variety: {variety}, Stems: {qty}."
 							if (bypass or on_final_dr) and age_days < 5:
@@ -1714,8 +1764,42 @@ def _transfer_outlived(bucket_id, row):
 	)
 
 
+def _receive_from_harvest(bucket_id):
+	"""A harvested bucket nobody received: receive it the way the Receiving scan does (same rules, into its harvest
+	farm's receiving cold store, an older harvest confirmed). True when a Receiving entry was made."""
+	keep_request, keep_response = getattr(frappe.local, "request", None), dict(frappe.response)
+
+	class _Request:
+		def get_json(self):
+			return {"bucket_id": bucket_id, "confirm_receive": 1}
+
+	try:
+		frappe.local.request = _Request()
+		createReceivingStockEntry()
+		return frappe.response.get("status") == "received"
+	finally:
+		frappe.local.request = keep_request
+		frappe.response.clear()
+		frappe.response.update(keep_response)
+
+
+class _ShelvingDeadlock(Exception):
+	"""A shelving scan hit a deadlock or lock wait before anything was committed: safe to run again."""
+
+
 @frappe.whitelist()
 def createShelvingEntry():
+	"""Shelve a scanned bucket. Stock postings at the farms (harvest, grading, issuing) lock the same rows, so a
+	scan can lose a deadlock: it is rolled back and run again, up to 3 times, while none of it was committed."""
+	for attempt in range(3):
+		frappe.flags.shelving_committed = False
+		try:
+			return _create_shelving_entry_once(last_try=attempt == 2)
+		except _ShelvingDeadlock:
+			time.sleep(0.3 * (attempt + 1))
+
+
+def _create_shelving_entry_once(last_try=True):
 	# ---------------------------------------------------------
 	# VALIDATION (NO RETURNS)
 	# ---------------------------------------------------------
@@ -2042,11 +2126,14 @@ def createShelvingEntry():
 
 		if not frappe.get_meta("Pick List Item").get_field("bucket"):
 			return
-		rows = frappe.get_all(
-			"Pick List Item",
-			# a row released from Stock Visibility (parent "<opl>~released") is on no pick list
-			filters={"bucket": bucket_id, "parent": ["not like", "%~released"]},
-			fields=["name", "parent"],
+		# only rows still in the transfer pipeline change; the bucket id's older rows (ids are reused) are not loaded
+		rows = frappe.db.sql(
+			"""SELECT name, parent FROM `tabPick List Item`
+			WHERE bucket = %s AND parenttype = 'Order Pick List' AND docstatus < 2
+			  AND parent NOT LIKE %s
+			  AND (IFNULL(in_transit, 0) = 1 OR IFNULL(awaiting_transfer, 0) = 1 OR IFNULL(loaded_in_trolley, 0) = 1)""",
+			(bucket_id, "%~released"),
+			as_dict=True,
 		)
 		from upande_packhouse.roses_warehouse_map import source_warehouse_for_farm
 
@@ -2135,6 +2222,7 @@ def createShelvingEntry():
 
 					bas_doc.save(ignore_permissions=True)
 					frappe.db.commit()
+					frappe.flags.shelving_committed = True
 
 					result["bas_updated"] = True
 					result["bas_available_qty"] = bas_doc.available_quantity
@@ -2196,6 +2284,7 @@ def createShelvingEntry():
 					continue
 
 				frappe.db.commit()
+				frappe.flags.shelving_committed = True
 				result["opl_submitted"].append(opl_name)
 				frappe.log_error(
 					title="OPL Auto-Submitted",
@@ -2249,6 +2338,12 @@ def createShelvingEntry():
 			# FETCH RECEIVING
 			fetch_latest_receiving(bucket_id, result)
 			receiving_doc = result.get("receiving_doc")
+			if not receiving_doc and _receive_from_harvest(bucket_id):
+				# harvested but never received: received now (into its harvest farm's cold store), then shelved
+				frappe.flags.shelving_committed = True
+				result["received_on_shelving"] = True
+				fetch_latest_receiving(bucket_id, result)
+				receiving_doc = result.get("receiving_doc")
 
 			mismatch = result.get("transfer_mismatch")
 			if not receiving_doc and mismatch:
@@ -2566,7 +2661,7 @@ def createShelvingEntry():
 									"SELECT COALESCE(SUM(md.qty), 0)"
 									" FROM `tabStock Entry` m"
 									" INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name"
-									" WHERE UPPER(m.custom_bucket_id) = UPPER(%s)"
+									" WHERE m.custom_bucket_id = %s"
 									"   AND m.stock_entry_type IN ('Coldroom Rejects', 'Quarantine Rejects')"
 									"   AND m.docstatus = 1"
 									"   AND TIMESTAMP(m.posting_date, SUBSTRING(m.posting_time, 1, 8))"
@@ -2731,6 +2826,17 @@ def createShelvingEntry():
 									"Shelving: transfer event not logged", frappe.get_traceback()
 								)
 
+							# A bucket reported missing has turned up here: close its open replacement records as
+							# Found (only reports on these flowers -- made after their receiving)
+							try:
+								from upande_packhouse.api.bucket_replacement import mark_found
+
+								result["replacements_found"] = mark_found(
+									bucket_id, shelf_id, data.get("farm"), since=receiving_doc.creation
+								)
+							except Exception:
+								frappe.log_error("Mark replaced bucket found failed", frappe.get_traceback())
+
 							# Build response message
 							msg = f"Bucket {bucket_id} shelved successfully with {qty} stems."
 							if result.get("shelved_info"):
@@ -2760,6 +2866,7 @@ def createShelvingEntry():
 									"bas_available_qty": result.get("bas_available_qty", 0),
 									"opl_submitted": result.get("opl_submitted", []),
 									"skipped_transfer": result.get("skipped_transfer", None),
+									"received_on_shelving": result.get("received_on_shelving", False),
 								},
 							}
 
@@ -2769,6 +2876,9 @@ def createShelvingEntry():
 		# Undo the half-done shelving (cleared transfer flags, posted legs) so a rescan
 		# starts clean instead of finding the flags gone and never posting the sale.
 		frappe.db.rollback()
+		lost_lock = isinstance(e, (frappe.QueryDeadlockError, frappe.QueryTimeoutError))
+		if lost_lock and not last_try and not frappe.flags.shelving_committed:
+			raise _ShelvingDeadlock from e
 		frappe.log_error("Unexpected error", e)
 		frappe.response["data"] = {
 			"status": "error",
@@ -4862,16 +4972,8 @@ def _discard_request_groups(farm, requests):
 				discarded_by=done[0].owner,
 				discarded_by_name=names.get(done[0].owner) or done[0].owner,
 			)
-		elif not b:
-			item["blocked_reason"] = "Not on a shelf at this farm (moved or issued)"
-		elif r.grade_b_moved_on and not r.discarded and not grade_b.is_due(r.grade_b_moved_on):
-			# stems sit in the farm's Grade B warehouse until Production Settings > Grade B Discard Age has passed
-			item["blocked_reason"] = "In Grade B until " + str(grade_b.due_on(r.grade_b_moved_on))
-		elif b.allocated:
-			item["blocked_reason"] = "Allocated to an order"
-		elif not b.discardable:
-			item["blocked_reason"] = "Not old enough to discard yet"
-		else:
+		elif b:
+			# On an approved request: discarded whatever its age, allocation or shelf, as createDiscardEntry does.
 			item["shelf"] = b.shelf  # where it is now, in case it was moved
 		items.setdefault(r.parent, []).append(item)
 
@@ -7053,12 +7155,191 @@ def getTraceability():
 						"stages": stages,
 						"warnings": warnings,
 						"allocation": allocation,
+						# where the bucket is right now: its live shelf row, blank when it is on no shelf
+						"current_shelf": shelf.get("parent") if (shelf and on_shelf_live) else "",
+						"current_shelf_farm": shelf.get("shelf_farm") if (shelf and on_shelf_live) else "",
+						# on no shelf: the last shelf it was actually on (Shelving Log, every move) -- never the
+						# allocation record's shelf, which is set at allocation and goes stale when the bucket moves
+						"last_shelf": (
+							""
+							if (shelf and on_shelf_live) or not bucket_id
+							else (
+								frappe.db.sql(
+									"""SELECT shelf FROM `tabShelving Log` WHERE bucket_id = %s AND IFNULL(shelf, '') != ''
+									ORDER BY COALESCE(removed_on, shelved_on) DESC LIMIT 1""",
+									(bucket_id,),
+								)
+								or [[""]]
+							)[0][0]
+						),
 					}
 				)
 
 		except Exception as e:
 			frappe.log_error("getTraceability error: " + str(e))
 			frappe.response["data"] = {"error": str(e)}
+
+
+@frappe.whitelist(methods=["POST"])
+def clearShelfItem(shelf_item: str | None = None):
+	"""Take one bucket row off its shelf -- a bucket the shelf holds on the system but not physically -- logged as
+	"Shelf Cleared". Shelf Clearer role (or Administrator), checked here, not only in the app. The same as live's
+	"Clear Shelf Item" Server Script, in the app so every site has it."""
+	name = (shelf_item or frappe.form_dict.get("shelf_item") or "").strip()
+	if not name:
+		return {"status": "error", "message": "shelf_item is required"}
+	if frappe.session.user != "Administrator" and "Shelf Clearer" not in frappe.get_roles():
+		return {"status": "error", "message": "You need the Shelf Clearer role to use this."}
+	row = frappe.db.get_value(
+		"Shelf Item",
+		name,
+		[
+			"parent",
+			"bucket_id",
+			"variety",
+			"stem_qty",
+			"stem_length",
+			"farm",
+			"greenhouse",
+			"warehouse",
+			"harvest_date",
+		],
+		as_dict=True,
+	)
+	if not row:
+		return {"status": "not_found", "message": "Shelf item not found: " + name}
+	frappe.delete_doc("Shelf Item", name, force=1, ignore_permissions=True)
+	now = frappe.utils.now()
+	open_log = frappe.db.get_value(
+		"Shelving Log",
+		{
+			"bucket_id": row.bucket_id,
+			"shelf_item": name,
+			"reason": "Shelved",
+			"removed_on": ["is", "not set"],
+		},
+		"name",
+	)
+	if open_log:
+		frappe.db.set_value(
+			"Shelving Log", open_log, {"removed_on": now, "reason": "Shelf Cleared"}, update_modified=False
+		)
+	else:
+		frappe.get_doc(
+			{
+				"doctype": "Shelving Log",
+				"bucket_id": row.bucket_id,
+				"shelf": row.parent,
+				"farm": row.farm,
+				"variety": row.variety,
+				"stem_length": row.stem_length,
+				"stem_qty": row.stem_qty,
+				"greenhouse": row.greenhouse,
+				"warehouse": row.warehouse,
+				"harvest_date": row.harvest_date,
+				"reason": "Shelf Cleared",
+				"shelved_on": now,
+				"shelved_by": frappe.session.user,
+				"removed_on": now,
+				"shelf_item": name,
+			}
+		).insert(ignore_permissions=True)
+	if row.parent and frappe.db.exists("Shelf", row.parent):
+		frappe.db.set_value("Shelf", row.parent, "modified", now, update_modified=False)
+	frappe.db.commit()
+	return {"status": "success", "shelf": row.parent, "cleared": name, "bucket_id": row.bucket_id}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def getShelfTraceability(shelf: str | None = None):
+	"""Traceability of a shelf: the buckets on it now (what each holds, since when, the orders holding it) and its
+	latest moves -- each bucket shelved onto it or taken off, and why -- newest first.
+	Payload: { "shelf": "<shelf QR json or id>" }"""
+	from upande_packhouse.api.not_found_report import parse_shelf
+
+	raw = shelf or frappe.form_dict.get("shelf")
+	if not raw and getattr(frappe, "request", None) and frappe.request.method == "POST":
+		raw = (frappe.request.get_json(silent=True) or {}).get("shelf")
+	shelf_id = parse_shelf(raw)
+	if not shelf_id:
+		return {"status": "error", "message": "Scan a shelf QR."}
+	row = frappe.db.get_value("Shelf", shelf_id, ["name", "farm"], as_dict=True)
+	if not row:
+		return {"status": "error", "message": f"{shelf_id} is not a shelf."}
+
+	today = frappe.utils.getdate(frappe.utils.nowdate())
+	items = frappe.db.sql(
+		"""SELECT name, bucket_id, variety, stem_length, stem_qty, greenhouse, date_added, harvest_date, owner
+		FROM `tabShelf Item` WHERE parent = %s AND parenttype = 'Shelf' ORDER BY date_added""",
+		(row.name,),
+		as_dict=True,
+	)
+	ids = sorted({str(i.bucket_id).upper() for i in items if i.bucket_id})
+	held = {}
+	if ids:
+		for a in frappe.db.sql(
+			"""SELECT bas.bucket_id, bas.item_code, so.name AS sales_order, ba.quantity_allocated,
+				COALESCE((SELECT o.order_name FROM `tabOrder Pick List` o WHERE o.sales_order = so.name
+				          AND IFNULL(o.order_name, '') != '' LIMIT 1), so.customer, so.name) AS order_name
+			FROM `tabBucket Allocation Status` bas
+			JOIN `tabBucket Allocations` ba ON ba.parent = bas.name AND IFNULL(ba.cancelled, 0) = 0
+				AND IFNULL(ba.issued, 0) = 0 AND ba.quantity_allocated > 0
+			JOIN `tabSales Order` so ON so.name = ba.sales_order
+			WHERE bas.bucket_id IN %(b)s AND bas.allocated_quantity > 0""",
+			{"b": tuple(ids)},
+			as_dict=True,
+		):
+			held.setdefault((str(a.bucket_id).upper(), a.item_code or ""), []).append(
+				{"order": a.order_name, "sales_order": a.sales_order, "stems": a.quantity_allocated}
+			)
+	on_shelf = [
+		{
+			"shelf_item": i.name,  # the row Clear from shelf removes
+			"bucket_id": i.bucket_id,
+			"variety": i.variety or "",
+			"stem_length": i.stem_length or "",
+			"stems": i.stem_qty or 0,
+			"greenhouse": i.greenhouse or "",
+			"shelved_on": str(i.date_added or ""),
+			"harvest_date": str(i.harvest_date or ""),
+			"age_days": frappe.utils.date_diff(today, i.harvest_date or i.date_added)
+			if (i.harvest_date or i.date_added)
+			else None,
+			"user": i.owner or "",
+			"orders": held.get((str(i.bucket_id).upper(), i.variety or ""), []),
+		}
+		for i in items
+	]
+	history = [
+		{
+			"bucket_id": h.bucket_id,
+			"variety": h.variety or "",
+			"stem_length": h.stem_length or "",
+			"stems": h.stem_qty or 0,
+			"reason": h.reason or "",
+			"shelved_on": str(h.shelved_on or ""),
+			"removed_on": str(h.removed_on or ""),
+			"user": h.shelved_by or "",
+		}
+		for h in frappe.db.sql(
+			"""SELECT bucket_id, variety, stem_length, stem_qty, reason, shelved_on, removed_on, shelved_by
+			FROM `tabShelving Log` WHERE shelf = %s
+			ORDER BY COALESCE(removed_on, shelved_on) DESC LIMIT 30""",
+			(row.name,),
+			as_dict=True,
+		)
+	]
+	return _with_user_names(
+		{
+			"status": "success",
+			"shelf": row.name,
+			"farm": row.farm or "",
+			"capacity": 2,
+			"buckets": len(ids),
+			"on_shelf": on_shelf,
+			"history": history,
+		}
+	)
 
 
 @frappe.whitelist()
@@ -15193,7 +15474,7 @@ def _coldroom_rejects_since(bucket_id, posting_date, posting_time):
         SELECT COALESCE(SUM(md.qty), 0)
         FROM `tabStock Entry` m
         INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name
-        WHERE UPPER(m.custom_bucket_id) = UPPER(%s)
+        WHERE m.custom_bucket_id = %s
           AND m.stock_entry_type IN ('Coldroom Rejects', 'Quarantine Rejects')
           AND m.docstatus = 1
           AND TIMESTAMP(m.posting_date, SUBSTRING(m.posting_time, 1, 8))
@@ -15222,7 +15503,7 @@ def fetchColdroomBucket():
                md.item_code AS variety, md.qty AS qty, md.t_warehouse AS t_warehouse
         FROM `tabStock Entry` m
         INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name
-        WHERE UPPER(m.custom_bucket_id) = UPPER(%s)
+        WHERE m.custom_bucket_id = %s
           AND m.stock_entry_type IN ('Receiving', 'Late Receipt')
           AND m.docstatus = 1
         ORDER BY m.posting_date DESC, m.posting_time DESC, m.creation DESC
@@ -15273,6 +15554,7 @@ def fetchColdroomBucket():
 		"rejected_so_far": rejected_so_far,
 		"available_stems": available,
 		"is_shelved": is_shelved,
+		"shelf": shelf[0].get("shelf") if shelf else "",
 		"source_warehouse": source_warehouse,
 		"receiving_entry": e.get("name"),
 	}
@@ -15291,6 +15573,8 @@ def saveColdroomReject():
 	if not isinstance(failures, list):
 		failures = []
 
+	whole_bucket = frappe.utils.cint(data.get("whole_bucket"))
+
 	if not bucket_id:
 		return {"status": "error", "message": "bucket_id is required."}
 
@@ -15299,6 +15583,13 @@ def saveColdroomReject():
 		return info
 
 	available = info["available_stems"]
+	if whole_bucket:
+		reasons = [(f.get("reason") or "").strip() for f in failures if (f.get("reason") or "").strip()]
+		if len(reasons) != 1:
+			return {"status": "error", "message": "Pick one reason to reject the whole bucket."}
+		if available <= 0:
+			return {"status": "error", "message": "Bucket {0} has no stems left to reject.".format(bucket_id)}
+		failures = [{"reason": reasons[0], "stems": available}]
 	variety = info["variety"]
 	farm = info["farm"]
 	greenhouse = info["greenhouse"]
@@ -15332,8 +15623,12 @@ def saveColdroomReject():
 
 	try:
 		qr_prefix = "Coldroom-{0}-".format(farm or "NA")
-		existing = frappe.get_all(
-			"Quality Reporting", filters=[["name", "like", qr_prefix + "%"]], fields=["name"]
+		# the highest number so far: names are zero-padded, so the longest then greatest is the last one
+		existing = frappe.db.sql(
+			"""SELECT name FROM `tabQuality Reporting` WHERE name LIKE %s
+			ORDER BY LENGTH(name) DESC, name DESC LIMIT 1""",
+			(qr_prefix + "%",),
+			as_dict=True,
 		)
 		maxn = 0
 		for row in existing:
@@ -15368,6 +15663,12 @@ def saveColdroomReject():
 		qr.flags.name_set = True
 		qr.insert(ignore_permissions=True)
 
+		# the type is set up by hand on live; a site without it gets it here (as live: a Material Transfer)
+		if not frappe.db.exists("Stock Entry Type", "Coldroom Rejects"):
+			frappe.get_doc(
+				{"doctype": "Stock Entry Type", "name": "Coldroom Rejects", "purpose": "Material Transfer"}
+			).insert(ignore_permissions=True)
+
 		se = frappe.get_doc(
 			{
 				"doctype": "Stock Entry",
@@ -15388,12 +15689,21 @@ def saveColdroomReject():
 						"t_warehouse": "Rejects - KR",
 						"basic_rate": 0.0,
 						"allow_zero_valuation_rate": 1,
+						# the cold store's own cost centre (Post Harvest), as every reject on live carries
+						"cost_center": frappe.db.get_value(
+							"Warehouse", source_warehouse, "custom_cost_center"
+						)
+						or None,
 					}
 				],
 			}
 		)
 		se.insert(ignore_permissions=True)
 		se.submit()
+
+		if whole_bucket:
+			# kept on its pick lists, marked rejected: the issuer replaces it (no shelf to look on)
+			_mark_rejected_on_pick_lists(bucket_id, _receiving_creation(info))
 
 		shelf_new_qty = None
 		if is_shelved:
@@ -15403,7 +15713,10 @@ def saveColdroomReject():
 				(bucket_id,),
 				as_dict=True,
 			)
-			if shelf:
+			if shelf and whole_bucket:
+				_take_rejected_bucket_off_shelves(bucket_id, since=_receiving_creation(info))
+				shelf_new_qty = 0
+			elif shelf:
 				shelf_doc = frappe.get_doc("Shelf", shelf[0]["shelf"])
 				for it in shelf_doc.items:
 					if (it.bucket_id or "").upper() == bucket_id.upper():
@@ -15412,7 +15725,7 @@ def saveColdroomReject():
 				shelf_doc.save(ignore_permissions=True)
 
 			bas = frappe.db.sql(
-				"SELECT name FROM `tabBucket Allocation Status` WHERE UPPER(bucket_id) = UPPER(%s)",
+				"SELECT name FROM `tabBucket Allocation Status` WHERE bucket_id = %s",
 				(bucket_id,),
 				as_dict=True,
 			)
@@ -15435,11 +15748,90 @@ def saveColdroomReject():
 			"is_shelved": is_shelved,
 			"shelf_new_qty": shelf_new_qty,
 			"source_warehouse": source_warehouse,
+			"whole_bucket": whole_bucket,
+			"message": (
+				"Bucket {0} rejected: all {1} stems ({2}).".format(bucket_id, total_rejected, qr.name)
+				if whole_bucket
+				else "Rejected {0} stems ({1}).".format(total_rejected, qr.name)
+			),
 		}
 	except Exception as e:
 		frappe.db.rollback()
 		frappe.log_error(frappe.get_traceback(), "saveColdroomReject Error")
 		return {"status": "error", "message": str(e)}
+
+
+def _receiving_creation(info):
+	"""When the bucket's current fill was received (its stems in hand): older records are another fill's."""
+	name = info.get("receiving_entry")
+	return frappe.db.get_value("Stock Entry", name, "creation") if name else None
+
+
+def _mark_rejected_on_pick_lists(bucket_id, since=None):
+	"""A wholly rejected bucket stays on the pick lists it is on, marked rejected and not found: the app shows
+	REJECTED with Replace, and the replacement needs no shelf scan (the row carries the shelf it was on)."""
+	has_rejected = frappe.get_meta("Pick List Item").has_field("rejected")
+	cond = " AND creation >= %(since)s" if since else ""
+	rows = frappe.db.sql(
+		"""SELECT name, shelf FROM `tabPick List Item`
+		WHERE bucket = %(b)s AND parenttype = 'Order Pick List' AND IFNULL(issued, 0) = 0
+		  AND IFNULL(not_found, 0) = 0 AND parent NOT LIKE %(rel)s"""
+		+ cond,
+		{"b": bucket_id, "rel": "%~released", "since": since},
+		as_dict=True,
+	)
+	now, user = frappe.utils.now(), frappe.session.user
+	for r in rows:
+		values = {
+			"not_found": 1,
+			"not_found_at": now,
+			"not_found_by": user,
+			"report_shelf": r.shelf or "",
+			"awaiting_transfer": 0,
+			"loaded_in_trolley": 0,
+			"trolley_id": "",
+		}
+		if has_rejected:
+			values["rejected"] = 1
+		frappe.db.set_value("Pick List Item", r.name, values)
+	return [r.name for r in rows]
+
+
+def _take_rejected_bucket_off_shelves(bucket_id, since=None):
+	"""A wholly rejected bucket has nothing left to shelve: take its rows off every shelf, and close every open
+	Shelving Log of its current fill (made since `since`) as "Discarded" -- a log left open by an earlier move too."""
+	rows = frappe.db.sql(
+		"SELECT name, parent FROM `tabShelf Item` WHERE bucket_id = %s",
+		(bucket_id,),
+		as_dict=True,
+	)
+	for r in rows:
+		# bucket_id first: the log is indexed on it, a lookup by shelf_item alone reads the whole log
+		log = frappe.db.get_value(
+			"Shelving Log", {"bucket_id": bucket_id, "shelf_item": r.name, "reason": "Shelved"}, "name"
+		)
+		if log:
+			frappe.db.set_value(
+				"Shelving Log",
+				log,
+				{"reason": "Discarded", "removed_on": frappe.utils.now_datetime()},
+				update_modified=False,
+			)
+		frappe.delete_doc("Shelf Item", r.name, force=1, ignore_permissions=True)
+		frappe.db.set_value("Shelf", r.parent, "modified", frappe.utils.now())
+	cond = " AND creation >= %(since)s" if since else ""
+	for log in frappe.db.sql_list(
+		"""SELECT name FROM `tabShelving Log` WHERE bucket_id = %(b)s AND reason = 'Shelved'
+		AND removed_on IS NULL"""
+		+ cond,
+		{"b": bucket_id, "since": since},
+	):
+		frappe.db.set_value(
+			"Shelving Log",
+			log,
+			{"reason": "Discarded", "removed_on": frappe.utils.now_datetime()},
+			update_modified=False,
+		)
 
 
 COLDROOM_PARAM_CATEGORY_ORDER = [
