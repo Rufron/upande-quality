@@ -15246,6 +15246,7 @@ def fetchColdroomBucket():
 		"rejected_so_far": rejected_so_far,
 		"available_stems": available,
 		"is_shelved": is_shelved,
+		"shelf": shelf[0].get("shelf") if shelf else "",
 		"source_warehouse": source_warehouse,
 		"receiving_entry": e.get("name"),
 	}
