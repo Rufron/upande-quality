@@ -120,24 +120,59 @@ def grade_b_row(bucket_id):
 	return rows[0] if rows and not rows[0].discarded else None
 
 
+def _in_grade_b(bucket_id, variety):
+	"""This bucket's stems of `variety` already moved to Grade B and not yet discarded."""
+	return bool(
+		frappe.db.sql(
+			"""SELECT 1 FROM `tabDiscard Request Bucket`
+			WHERE bucket_id = %s AND variety = %s AND parenttype = 'Discard Request'
+			AND IFNULL(grade_b_entry, '') != '' AND IFNULL(discarded, 0) = 0 LIMIT 1""",
+			(bucket_id, variety),
+		)
+	)
+
+
+def _bucket_stock(bucket_id, item_code, since):
+	"""(cold store, stems) holding this bucket's stems of `item_code` now, from its stock entries since it was
+	received: a bucket moved to another farm (Remote Transfers) is in that farm's cold store, not where it was
+	received. (None, 0) when no cold store holds any."""
+	net = {}
+	for t, s_wh, qty in frappe.db.sql(
+		"""SELECT sed.t_warehouse, sed.s_warehouse, sed.transfer_qty
+		FROM `tabStock Entry` se JOIN `tabStock Entry Detail` sed ON sed.parent = se.name
+		WHERE se.custom_bucket_id = %s AND se.docstatus = 1 AND sed.item_code = %s AND se.creation >= %s""",
+		(bucket_id, item_code, since),
+	):
+		if t:
+			net[t] = net.get(t, 0.0) + flt(qty)
+		if s_wh:
+			net[s_wh] = net.get(s_wh, 0.0) - flt(qty)
+	held = [(w, q) for w, q in net.items() if q > 0 and "Cold Store" in w]
+	return max(held, key=lambda x: x[1]) if held else (None, 0.0)
+
+
 def _move_bucket(row, company, farm):
 	bucket_id = row.bucket_id
-	if grade_b_row(bucket_id):
+	variety = row.get("variety")
+	if (variety and _in_grade_b(bucket_id, variety)) or (not variety and grade_b_row(bucket_id)):
 		return "already in Grade B (moved by an earlier request)"
 	receiving = _latest_receiving(bucket_id)
 	if not receiving or not receiving.items:
 		return "no receiving entry"
 	if _already_discarded(bucket_id, receiving):
 		return "already discarded"
-	item = receiving.items[0]
-	source = item.t_warehouse
+	# the row's own variety: a mixed bucket is received as one line per variety
+	item = next((i for i in receiving.items if variety and i.item_code == variety), receiving.items[0])
 	target = grade_b_warehouse(farm, company)
+	source, held = _bucket_stock(bucket_id, item.item_code, receiving.creation)
+	if not source:
+		source, held = item.t_warehouse, flt(item.qty)
 	if source == target:
 		return "already in Grade B"
 	on_hand = flt(
 		frappe.db.get_value("Bin", {"item_code": item.item_code, "warehouse": source}, "actual_qty")
 	)
-	qty = min(flt(item.qty), on_hand)
+	qty = min(flt(row.get("stem_qty")) or flt(item.qty), held, on_hand)
 	if qty <= 0:
 		return f"no stock of {item.item_code} in {source}"
 
