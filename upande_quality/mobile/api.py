@@ -7173,6 +7173,61 @@ def getTraceability():
 			frappe.response["data"] = {"error": str(e)}
 
 
+@frappe.whitelist(methods=["POST"])
+def clearShelfItem(shelf_item: str | None = None):
+	"""Take one bucket row off its shelf -- a bucket the shelf holds on the system but not physically -- logged as
+	"Shelf Cleared". Shelf Clearer role (or Administrator), checked here, not only in the app. The same as live's
+	"Clear Shelf Item" Server Script, in the app so every site has it."""
+	name = (shelf_item or frappe.form_dict.get("shelf_item") or "").strip()
+	if not name:
+		return {"status": "error", "message": "shelf_item is required"}
+	if frappe.session.user != "Administrator" and "Shelf Clearer" not in frappe.get_roles():
+		return {"status": "error", "message": "You need the Shelf Clearer role to use this."}
+	row = frappe.db.get_value(
+		"Shelf Item",
+		name,
+		["parent", "bucket_id", "variety", "stem_qty", "stem_length", "farm", "greenhouse", "warehouse", "harvest_date"],
+		as_dict=True,
+	)
+	if not row:
+		return {"status": "not_found", "message": "Shelf item not found: " + name}
+	frappe.delete_doc("Shelf Item", name, force=1, ignore_permissions=True)
+	now = frappe.utils.now()
+	open_log = frappe.db.get_value(
+		"Shelving Log",
+		{"bucket_id": row.bucket_id, "shelf_item": name, "reason": "Shelved", "removed_on": ["is", "not set"]},
+		"name",
+	)
+	if open_log:
+		frappe.db.set_value(
+			"Shelving Log", open_log, {"removed_on": now, "reason": "Shelf Cleared"}, update_modified=False
+		)
+	else:
+		frappe.get_doc(
+			{
+				"doctype": "Shelving Log",
+				"bucket_id": row.bucket_id,
+				"shelf": row.parent,
+				"farm": row.farm,
+				"variety": row.variety,
+				"stem_length": row.stem_length,
+				"stem_qty": row.stem_qty,
+				"greenhouse": row.greenhouse,
+				"warehouse": row.warehouse,
+				"harvest_date": row.harvest_date,
+				"reason": "Shelf Cleared",
+				"shelved_on": now,
+				"shelved_by": frappe.session.user,
+				"removed_on": now,
+				"shelf_item": name,
+			}
+		).insert(ignore_permissions=True)
+	if row.parent and frappe.db.exists("Shelf", row.parent):
+		frappe.db.set_value("Shelf", row.parent, "modified", now, update_modified=False)
+	frappe.db.commit()
+	return {"status": "success", "shelf": row.parent, "cleared": name, "bucket_id": row.bucket_id}
+
+
 @frappe.whitelist(methods=["GET", "POST"])
 def getShelfTraceability(shelf: str | None = None):
 	"""Traceability of a shelf: the buckets on it now (what each holds, since when, the orders holding it) and its
@@ -7192,7 +7247,7 @@ def getShelfTraceability(shelf: str | None = None):
 
 	today = frappe.utils.getdate(frappe.utils.nowdate())
 	items = frappe.db.sql(
-		"""SELECT bucket_id, variety, stem_length, stem_qty, greenhouse, date_added, harvest_date, owner
+		"""SELECT name, bucket_id, variety, stem_length, stem_qty, greenhouse, date_added, harvest_date, owner
 		FROM `tabShelf Item` WHERE parent = %s AND parenttype = 'Shelf' ORDER BY date_added""",
 		(row.name,),
 		as_dict=True,
@@ -7217,6 +7272,7 @@ def getShelfTraceability(shelf: str | None = None):
 			)
 	on_shelf = [
 		{
+			"shelf_item": i.name,  # the row Clear from shelf removes
 			"bucket_id": i.bucket_id,
 			"variety": i.variety or "",
 			"stem_length": i.stem_length or "",
