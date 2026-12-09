@@ -7151,6 +7151,20 @@ def getTraceability():
 						# where the bucket is right now: its live shelf row, blank when it is on no shelf
 						"current_shelf": shelf.get("parent") if (shelf and on_shelf_live) else "",
 						"current_shelf_farm": shelf.get("shelf_farm") if (shelf and on_shelf_live) else "",
+						# on no shelf: the last shelf it was actually on (Shelving Log, every move) -- never the
+						# allocation record's shelf, which is set at allocation and goes stale when the bucket moves
+						"last_shelf": (
+							""
+							if (shelf and on_shelf_live) or not bucket_id
+							else (
+								frappe.db.sql(
+									"""SELECT shelf FROM `tabShelving Log` WHERE bucket_id = %s AND IFNULL(shelf, '') != ''
+									ORDER BY COALESCE(removed_on, shelved_on) DESC LIMIT 1""",
+									(bucket_id,),
+								)
+								or [[""]]
+							)[0][0]
+						),
 					}
 				)
 
