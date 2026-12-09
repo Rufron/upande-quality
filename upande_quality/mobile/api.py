@@ -2020,11 +2020,14 @@ def createShelvingEntry():
 
 		if not frappe.get_meta("Pick List Item").get_field("bucket"):
 			return
-		rows = frappe.get_all(
-			"Pick List Item",
-			# a row released from Stock Visibility (parent "<opl>~released") is on no pick list
-			filters={"bucket": bucket_id, "parent": ["not like", "%~released"]},
-			fields=["name", "parent"],
+		# only rows still in the transfer pipeline change; the bucket id's older rows (ids are reused) are not loaded
+		rows = frappe.db.sql(
+			"""SELECT name, parent FROM `tabPick List Item`
+			WHERE bucket = %s AND parenttype = 'Order Pick List' AND docstatus < 2
+			  AND parent NOT LIKE %s
+			  AND (IFNULL(in_transit, 0) = 1 OR IFNULL(awaiting_transfer, 0) = 1 OR IFNULL(loaded_in_trolley, 0) = 1)""",
+			(bucket_id, "%~released"),
+			as_dict=True,
 		)
 		from upande_packhouse.roses_warehouse_map import source_warehouse_for_farm
 
