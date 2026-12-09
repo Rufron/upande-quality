@@ -800,18 +800,6 @@ def createDiscardEntry():
 		return False
 
 	# ---------------------------------------------------------
-	# CHECK IF BUCKET IS ALLOCATED TO AN ORDER
-	# ---------------------------------------------------------
-	def is_bucket_allocated(bucket_id):
-		"""True if stems of the bucket's current harvest are allocated to an order that still holds it (the
-		shared rule in upande_quality/discard.py). Hard backstop: a discard request is a fetch-time snapshot,
-		so a listed bucket may have been allocated afterwards — never discard it."""
-		from upande_quality.discard import shelf_buckets
-
-		b = shelf_buckets([farm] if farm else None, [bucket_id]).get(str(bucket_id or "").upper())
-		return bool(b and b.allocated)
-
-	# ---------------------------------------------------------
 	# SET FIELD ONLY IF IT EXISTS ON THE DOCTYPE
 	# ---------------------------------------------------------
 	def set_if_exists(doc, fieldname, value):
@@ -987,20 +975,10 @@ def createDiscardEntry():
 			bypass = False
 			done = False
 
-			# When the discard comes via the discard list, authorise the bypass by
-			# verifying the bucket is actually on an Approved Discard Request — and
-			# hard-block it if it has since been allocated (the list is a fetch-time
-			# snapshot, so a bucket can be allocated after the request was built).
+			# Discard-list scan: a bucket on an approved Discard Request is discarded, whatever its age,
+			# allocation or shelf.
 			if from_discard_request:
-				if is_bucket_allocated(bucket_id):
-					frappe.response["data"] = {
-						"status": "failed",
-						"reason": "bucket_allocated",
-						"message": "This bucket has been allocated to an order and can no longer be discarded.",
-						"payload": {"bucket_id": bucket_id},
-					}
-					done = True
-				elif is_in_approved_discard_request(bucket_id, farm):
+				if is_in_approved_discard_request(bucket_id, farm):
 					bypass = True
 				else:
 					frappe.response["data"] = {
@@ -4862,15 +4840,8 @@ def _discard_request_groups(farm, requests):
 				discarded_by=done[0].owner,
 				discarded_by_name=names.get(done[0].owner) or done[0].owner,
 			)
-		elif not b:
-			item["blocked_reason"] = "Not on a shelf at this farm (moved or issued)"
-		elif r.grade_b_moved_on and not r.discarded and not grade_b.is_due(r.grade_b_moved_on):
-			# stems sit in the farm's Grade B warehouse until Production Settings > Grade B Discard Age has passed
-			item["blocked_reason"] = "In Grade B until " + str(grade_b.due_on(r.grade_b_moved_on))
-		elif b.allocated:
-			item["blocked_reason"] = "Allocated to an order"
-		else:
-			# On an approved request: discarded whatever its age, as createDiscardEntry does.
+		elif b:
+			# On an approved request: discarded whatever its age, allocation or shelf, as createDiscardEntry does.
 			item["shelf"] = b.shelf  # where it is now, in case it was moved
 		items.setdefault(r.parent, []).append(item)
 

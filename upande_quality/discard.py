@@ -22,19 +22,16 @@ from upande_quality.upande_quality.doctype.production_settings.production_settin
 )
 
 
-def shelf_buckets(farms=None, bucket_ids=None):
-	"""Every bucket on a shelf (at `farms` when given; only `bucket_ids` when given), keyed by upper-case bucket id:
-	its shelf line plus `since` (the date its age counts from), `age_days`, `discard_age`, `allocated` and
-	`discardable`."""
-	cond, inner, params, alloc = "", "", {}, ""
+def shelf_buckets(farms=None):
+	"""Every bucket on a shelf (at `farms` when given), keyed by upper-case bucket id: its shelf line plus `since`
+	(the date its age counts from), `age_days`, `discard_age`, `allocated` and `discardable`."""
+	cond, inner, params = "", "", {}
 	if farms:
-		cond, inner = " AND sh.farm IN %(farms)s", " AND sh2.farm IN %(farms)s"
-		params["farms"] = tuple(farms)
-	if bucket_ids:
-		cond += " AND si.bucket_id IN %(ids)s"
-		inner += " AND si2.bucket_id IN %(ids)s"
-		alloc = " AND bas.bucket_id IN %(ids)s"
-		params["ids"] = tuple(bucket_ids)
+		cond, inner, params = (
+			" AND sh.farm IN %(farms)s",
+			" AND sh2.farm IN %(farms)s",
+			{"farms": tuple(farms)},
+		)
 	rows = frappe.db.sql(
 		f"""SELECT si.bucket_id, si.parent AS shelf, si.date_added, si.variety, si.stem_qty, si.stem_length,
 			si.greenhouse, si.warehouse, sh.farm, it.item_group,
@@ -79,8 +76,7 @@ def shelf_buckets(farms=None, bucket_ids=None):
 		LEFT JOIN `tabBucket Allocations` ba ON ba.parent = bas.name AND IFNULL(ba.cancelled, 0) = 0
 			AND IFNULL(ba.issued, 0) = 0 AND ba.quantity_allocated > 0
 		LEFT JOIN `tabSales Order` so ON so.name = ba.sales_order
-		WHERE bas.allocated_quantity > 0""" + alloc,
-		params,
+		WHERE bas.allocated_quantity > 0""",
 		as_dict=True,
 	):
 		b = out.get(str(a.bucket_id or "").upper())
