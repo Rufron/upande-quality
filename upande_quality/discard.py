@@ -14,7 +14,7 @@ released (release_past_due): the bucket comes off the order's pick list, with a 
 
 import frappe
 from frappe import _
-from frappe.utils import date_diff, getdate, nowdate
+from frappe.utils import add_days, date_diff, getdate, nowdate
 
 from upande_quality.grade_b import grade_b_days
 from upande_quality.upande_quality.doctype.production_settings.production_settings import (
@@ -178,6 +178,31 @@ def todays_requests(farm=None):
 				else ""
 			),
 			(nowdate(), farm) if farm else (nowdate(),),
+		)
+	}
+
+
+def open_requests(farm=None, days=30):
+	"""Approved Discard Requests (of the last `days` days) with a bucket row not yet discarded, at `farm` when given:
+	name -> creation. The app lists these, so a request made on an earlier day stays on it until its buckets are
+	discarded; today's requests are always in, as before."""
+	since = add_days(nowdate(), -days)
+	return {
+		r[0]: str(r[1])
+		for r in frappe.db.sql(
+			"""SELECT d.name, d.creation FROM `tabDiscard Request` d
+			WHERE d.docstatus = 1 AND IFNULL(d.workflow_state, '') != 'Rejected' AND d.creation >= %(since)s
+			  AND (d.creation >= %(today)s OR EXISTS (
+				SELECT 1 FROM `tabDiscard Request Bucket` b WHERE b.parent = d.name AND b.parenttype = 'Discard Request'
+				  AND IFNULL(b.discarded, 0) = 0 AND b.bucket_id > ''"""
+			+ (" AND b.farm = %(farm)s" if farm else "")
+			+ """))"""
+			+ (
+				" AND d.name IN (SELECT parent FROM `tabDiscard Request Bucket` WHERE farm = %(farm)s)"
+				if farm
+				else ""
+			),
+			{"since": since, "today": nowdate(), "farm": farm},
 		)
 	}
 

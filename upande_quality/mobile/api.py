@@ -14,7 +14,7 @@ import frappe
 from frappe import _
 
 from upande_quality import grade_b
-from upande_quality.discard import shelf_buckets, todays_requests
+from upande_quality.discard import open_requests, shelf_buckets
 from upande_quality.upande_quality.doctype.production_settings.production_settings import (
 	discard_age_for,
 	discard_age_resolver,
@@ -4862,8 +4862,9 @@ def getFreeShelves(farm: str | None = None):
 
 @frappe.whitelist()
 def getDiscardRequestBuckets():
-	"""The farm's discard list for the app: today's Discard Requests, newest first, with EVERY bucket row on them so
-	the app always matches the request in the desk. Each row is "to discard", "discarded" (by whom, when) or blocked
+	"""The farm's discard list for the app: approved Discard Requests still holding buckets to discard (today's with
+	EVERY bucket row, so the app matches the request in the desk; an earlier day's with the rows still to discard),
+	newest first. Each row is "to discard", "discarded" (by whom, when) or blocked
 	with a reason when the bucket changed after it was listed. Which buckets are discardable is the shared rule in
 	upande_quality/discard.py, the same one the nightly job and Fetch Buckets use.
 	Payload: { "farm": "<Farm>" } -> { status, farm, buckets: [to discard], count, requests: [...] }"""
@@ -4874,7 +4875,7 @@ def getDiscardRequestBuckets():
 		if not farm:
 			frappe.response["message"] = {"status": "error", "message": "farm is required.", "buckets": []}
 			return
-		requests = todays_requests(farm)
+		requests = open_requests(farm)
 		groups = _discard_request_groups(farm, requests) if requests else []
 		# Flat list of what is still to discard, one row per bucket (older app versions read this).
 		buckets = {}
@@ -4915,6 +4916,7 @@ def _discard_request_groups(farm, requests):
 		limit_page_length=0,
 	)
 	shelf = shelf_buckets([farm])
+	today = frappe.utils.nowdate()
 	# Discards since the oldest of today's requests; a row is discarded when its bucket was discarded after
 	# its request was made.
 	discards = {}
@@ -4965,6 +4967,11 @@ def _discard_request_groups(farm, requests):
 		}
 		done = [d for d in discards.get(key, []) if str(d.creation) >= requests[r.parent]]
 		b = shelf.get(key)
+		if requests[r.parent][:10] < today:
+			# a request from an earlier day: only its rows still to discard -- the bucket is on a shelf with the fill
+			# it was listed for (not emptied and filled again since) and not discarded yet
+			if r.discarded or done or not b or str(b.since) > requests[r.parent][:10]:
+				continue
 		if done:
 			item.update(
 				discarded=1,
@@ -4986,6 +4993,8 @@ def _discard_request_groups(farm, requests):
 		# whoever submitted the request approved it.
 		approver = m.approved_by or m.modified_by
 		its = items.get(req, [])
+		if not its:
+			continue
 		groups.append(
 			{
 				"name": req,
