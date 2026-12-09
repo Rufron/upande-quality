@@ -30,5 +30,37 @@
   "doctype": "QC Control Point",
   "modified": "2026-09-01 16:17:59.195546",
   "name": "COLDBOOM"
+ },
+ {
+  "control_area": "Coldroom",
+  "control_point": "Coldroom",
+  "docstatus": 0,
+  "doctype": "QC Control Point",
+  "modified": "2026-09-28 16:30:46.079098",
+  "name": "Coldroom"
+ },
+ {
+  "control_area": null,
+  "control_point": "Loading",
+  "docstatus": 0,
+  "doctype": "QC Control Point",
+  "modified": "2026-09-28 11:43:54.172998",
+  "name": "Loading"
+ },
+ {
+  "control_area": null,
+  "control_point": "Precooling",
+  "docstatus": 0,
+  "doctype": "QC Control Point",
+  "modified": "2026-09-28 11:48:31.320976",
+  "name": "Precooling"
+ },
+ {
+  "control_area": null,
+  "control_point": "Staging",
+  "docstatus": 0,
+  "doctype": "QC Control Point",
+  "modified": "2026-09-28 11:42:50.098462",
+  "name": "Staging"
  }
 ]

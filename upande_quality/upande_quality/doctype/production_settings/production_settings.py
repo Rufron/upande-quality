@@ -13,13 +13,14 @@ GROUPINGS = (
 
 
 def bucket_request_grouping(doc=None):
-	"""How the app's Bucket Requests groups a trip's buckets: 'team', 'order' or 'variety' --
-	the one ticked in Production Settings; none ticked is 'variety'."""
+	"""How the app's Bucket Requests groups a trip's buckets: 'team', 'order' or 'variety' -- the one ticked in
+	Production Settings; none ticked is 'none', one plain list (an older app build, reading only the order and team
+	flags, still lists them per variety)."""
 	doc = doc or frappe.get_cached_doc("Production Settings")
 	for field, mode in GROUPINGS:
 		if frappe.utils.cint(doc.get(field)):
 			return mode
-	return "variety"
+	return "none"
 
 
 class ProductionSettings(Document):
