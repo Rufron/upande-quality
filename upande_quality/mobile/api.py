@@ -2544,7 +2544,7 @@ def createShelvingEntry():
 									"SELECT COALESCE(SUM(md.qty), 0)"
 									" FROM `tabStock Entry` m"
 									" INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name"
-									" WHERE UPPER(m.custom_bucket_id) = UPPER(%s)"
+									" WHERE m.custom_bucket_id = %s"
 									"   AND m.stock_entry_type IN ('Coldroom Rejects', 'Quarantine Rejects')"
 									"   AND m.docstatus = 1"
 									"   AND TIMESTAMP(m.posting_date, SUBSTRING(m.posting_time, 1, 8))"
@@ -15163,7 +15163,7 @@ def _coldroom_rejects_since(bucket_id, posting_date, posting_time):
         SELECT COALESCE(SUM(md.qty), 0)
         FROM `tabStock Entry` m
         INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name
-        WHERE UPPER(m.custom_bucket_id) = UPPER(%s)
+        WHERE m.custom_bucket_id = %s
           AND m.stock_entry_type IN ('Coldroom Rejects', 'Quarantine Rejects')
           AND m.docstatus = 1
           AND TIMESTAMP(m.posting_date, SUBSTRING(m.posting_time, 1, 8))
@@ -15192,7 +15192,7 @@ def fetchColdroomBucket():
                md.item_code AS variety, md.qty AS qty, md.t_warehouse AS t_warehouse
         FROM `tabStock Entry` m
         INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name
-        WHERE UPPER(m.custom_bucket_id) = UPPER(%s)
+        WHERE m.custom_bucket_id = %s
           AND m.stock_entry_type IN ('Receiving', 'Late Receipt')
           AND m.docstatus = 1
         ORDER BY m.posting_date DESC, m.posting_time DESC, m.creation DESC
@@ -15261,6 +15261,8 @@ def saveColdroomReject():
 	if not isinstance(failures, list):
 		failures = []
 
+	whole_bucket = frappe.utils.cint(data.get("whole_bucket"))
+
 	if not bucket_id:
 		return {"status": "error", "message": "bucket_id is required."}
 
@@ -15269,6 +15271,13 @@ def saveColdroomReject():
 		return info
 
 	available = info["available_stems"]
+	if whole_bucket:
+		reasons = [(f.get("reason") or "").strip() for f in failures if (f.get("reason") or "").strip()]
+		if len(reasons) != 1:
+			return {"status": "error", "message": "Pick one reason to reject the whole bucket."}
+		if available <= 0:
+			return {"status": "error", "message": "Bucket {0} has no stems left to reject.".format(bucket_id)}
+		failures = [{"reason": reasons[0], "stems": available}]
 	variety = info["variety"]
 	farm = info["farm"]
 	greenhouse = info["greenhouse"]
@@ -15373,7 +15382,10 @@ def saveColdroomReject():
 				(bucket_id,),
 				as_dict=True,
 			)
-			if shelf:
+			if shelf and whole_bucket:
+				_take_rejected_bucket_off_shelves(bucket_id)
+				shelf_new_qty = 0
+			elif shelf:
 				shelf_doc = frappe.get_doc("Shelf", shelf[0]["shelf"])
 				for it in shelf_doc.items:
 					if (it.bucket_id or "").upper() == bucket_id.upper():
@@ -15382,7 +15394,7 @@ def saveColdroomReject():
 				shelf_doc.save(ignore_permissions=True)
 
 			bas = frappe.db.sql(
-				"SELECT name FROM `tabBucket Allocation Status` WHERE UPPER(bucket_id) = UPPER(%s)",
+				"SELECT name FROM `tabBucket Allocation Status` WHERE bucket_id = %s",
 				(bucket_id,),
 				as_dict=True,
 			)
@@ -15405,11 +15417,38 @@ def saveColdroomReject():
 			"is_shelved": is_shelved,
 			"shelf_new_qty": shelf_new_qty,
 			"source_warehouse": source_warehouse,
+			"whole_bucket": whole_bucket,
+			"message": (
+				"Bucket {0} rejected: all {1} stems ({2}).".format(bucket_id, total_rejected, qr.name)
+				if whole_bucket
+				else "Rejected {0} stems ({1}).".format(total_rejected, qr.name)
+			),
 		}
 	except Exception as e:
 		frappe.db.rollback()
 		frappe.log_error(frappe.get_traceback(), "saveColdroomReject Error")
 		return {"status": "error", "message": str(e)}
+
+
+def _take_rejected_bucket_off_shelves(bucket_id):
+	"""A wholly rejected bucket has nothing left to shelve: take its rows off every shelf,
+	closing each Shelving Log as "Discarded"."""
+	rows = frappe.db.sql(
+		"SELECT name, parent FROM `tabShelf Item` WHERE bucket_id = %s",
+		(bucket_id,),
+		as_dict=True,
+	)
+	for r in rows:
+		log = frappe.db.get_value("Shelving Log", {"shelf_item": r.name, "reason": "Shelved"}, "name")
+		if log:
+			frappe.db.set_value(
+				"Shelving Log",
+				log,
+				{"reason": "Discarded", "removed_on": frappe.utils.now_datetime()},
+				update_modified=False,
+			)
+		frappe.delete_doc("Shelf Item", r.name, force=1, ignore_permissions=True)
+		frappe.db.set_value("Shelf", r.parent, "modified", frappe.utils.now())
 
 
 COLDROOM_PARAM_CATEGORY_ORDER = [
