@@ -12,9 +12,17 @@ from upande_quality.mobile import api
 
 def _se(name, kind, day, hour):
 	return frappe._dict(
-		name=name, stock_entry_type=kind, posting_date=date(2026, 12, day), posting_time="00:00:00",
-		creation=datetime(2026, 12, day, hour), custom_stem_length="", custom_bunch_id="", farm="",
-		custom_pending_reshelving=0, custom_greenhouse="", custom_cut_stage="",
+		name=name,
+		stock_entry_type=kind,
+		posting_date=date(2026, 12, day),
+		posting_time="00:00:00",
+		creation=datetime(2026, 12, day, hour),
+		custom_stem_length="",
+		custom_bunch_id="",
+		farm="",
+		custom_pending_reshelving=0,
+		custom_greenhouse="",
+		custom_cut_stage="",
 	)
 
 
@@ -31,13 +39,20 @@ def _session(rows):
 class UnitTestBucketSessionBounds(UnitTestCase):
 	def test_the_previous_round_is_left_out(self):
 		rows = [
-			_se("H1", "Harvesting", 5, 8), _se("R1", "Receiving", 5, 10),
-			_se("H2", "Harvesting", 7, 8), _se("R2", "Receiving", 7, 10),
+			_se("H1", "Harvesting", 5, 8),
+			_se("R1", "Receiving", 5, 10),
+			_se("H2", "Harvesting", 7, 8),
+			_se("R2", "Receiving", 7, 10),
 		]
 		self.assertEqual(sorted(_session(rows)), ["H2", "R2"])
 
 	def test_a_round_not_received_yet_starts_after_the_last_receiving(self):
-		rows = [_se("H1", "Harvesting", 5, 8), _se("R1", "Receiving", 5, 10), _se("H2", "Harvesting", 7, 8), _se("G2", "Grading", 7, 9)]
+		rows = [
+			_se("H1", "Harvesting", 5, 8),
+			_se("R1", "Receiving", 5, 10),
+			_se("H2", "Harvesting", 7, 8),
+			_se("G2", "Grading", 7, 9),
+		]
 		self.assertEqual(sorted(_session(rows)), ["G2", "H2"])
 
 	def test_a_single_round_is_whole(self):

@@ -648,7 +648,10 @@ def correctDetails():
 							if bas_updates:
 								for bas in frappe.get_all(
 									"Bucket Allocation Status",
-									filters={"bucket_id": canonical_bucket, "harvest_date": [">=", narrow_date]},
+									filters={
+										"bucket_id": canonical_bucket,
+										"harvest_date": [">=", narrow_date],
+									},
 									pluck="name",
 								):
 									frappe.db.set_value("Bucket Allocation Status", bas, bas_updates)
@@ -677,7 +680,9 @@ def correctDetails():
 									pluck="name",
 								):
 									if log_updates:
-										frappe.db.set_value("Shelving Log", lg, log_updates, update_modified=False)
+										frappe.db.set_value(
+											"Shelving Log", lg, log_updates, update_modified=False
+										)
 										log.append("Shelving Log " + lg + " updated")
 
 							frappe.db.commit()
@@ -1134,7 +1139,9 @@ def createDiscardEntry():
 									status="Discarded",
 								)
 							except Exception:
-								frappe.log_error("Close replacement on discard failed", frappe.get_traceback())
+								frappe.log_error(
+									"Close replacement on discard failed", frappe.get_traceback()
+								)
 
 							success_message = f"Bucket {bucket_id} discarded successfully. Age: {age_days} days, Variety: {variety}, Stems: {qty}."
 							if (bypass or on_final_dr) and age_days < 5:
@@ -7186,7 +7193,17 @@ def clearShelfItem(shelf_item: str | None = None):
 	row = frappe.db.get_value(
 		"Shelf Item",
 		name,
-		["parent", "bucket_id", "variety", "stem_qty", "stem_length", "farm", "greenhouse", "warehouse", "harvest_date"],
+		[
+			"parent",
+			"bucket_id",
+			"variety",
+			"stem_qty",
+			"stem_length",
+			"farm",
+			"greenhouse",
+			"warehouse",
+			"harvest_date",
+		],
 		as_dict=True,
 	)
 	if not row:
@@ -7195,7 +7212,12 @@ def clearShelfItem(shelf_item: str | None = None):
 	now = frappe.utils.now()
 	open_log = frappe.db.get_value(
 		"Shelving Log",
-		{"bucket_id": row.bucket_id, "shelf_item": name, "reason": "Shelved", "removed_on": ["is", "not set"]},
+		{
+			"bucket_id": row.bucket_id,
+			"shelf_item": name,
+			"reason": "Shelved",
+			"removed_on": ["is", "not set"],
+		},
 		"name",
 	)
 	if open_log:
@@ -7280,7 +7302,9 @@ def getShelfTraceability(shelf: str | None = None):
 			"greenhouse": i.greenhouse or "",
 			"shelved_on": str(i.date_added or ""),
 			"harvest_date": str(i.harvest_date or ""),
-			"age_days": frappe.utils.date_diff(today, i.harvest_date or i.date_added) if (i.harvest_date or i.date_added) else None,
+			"age_days": frappe.utils.date_diff(today, i.harvest_date or i.date_added)
+			if (i.harvest_date or i.date_added)
+			else None,
 			"user": i.owner or "",
 			"orders": held.get((str(i.bucket_id).upper(), i.variety or ""), []),
 		}
@@ -15666,7 +15690,9 @@ def saveColdroomReject():
 						"basic_rate": 0.0,
 						"allow_zero_valuation_rate": 1,
 						# the cold store's own cost centre (Post Harvest), as every reject on live carries
-						"cost_center": frappe.db.get_value("Warehouse", source_warehouse, "custom_cost_center")
+						"cost_center": frappe.db.get_value(
+							"Warehouse", source_warehouse, "custom_cost_center"
+						)
 						or None,
 					}
 				],
@@ -15749,7 +15775,8 @@ def _mark_rejected_on_pick_lists(bucket_id, since=None):
 	rows = frappe.db.sql(
 		"""SELECT name, shelf FROM `tabPick List Item`
 		WHERE bucket = %(b)s AND parenttype = 'Order Pick List' AND IFNULL(issued, 0) = 0
-		  AND IFNULL(not_found, 0) = 0 AND parent NOT LIKE %(rel)s""" + cond,
+		  AND IFNULL(not_found, 0) = 0 AND parent NOT LIKE %(rel)s"""
+		+ cond,
 		{"b": bucket_id, "rel": "%~released", "since": since},
 		as_dict=True,
 	)
@@ -15795,7 +15822,8 @@ def _take_rejected_bucket_off_shelves(bucket_id, since=None):
 	cond = " AND creation >= %(since)s" if since else ""
 	for log in frappe.db.sql_list(
 		"""SELECT name FROM `tabShelving Log` WHERE bucket_id = %(b)s AND reason = 'Shelved'
-		AND removed_on IS NULL""" + cond,
+		AND removed_on IS NULL"""
+		+ cond,
 		{"b": bucket_id, "since": since},
 	):
 		frappe.db.set_value(

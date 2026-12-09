@@ -19,7 +19,10 @@ class UnitTestShelvingDeadlockRetry(UnitTestCase):
 				raise api._ShelvingDeadlock()
 			return out
 
-		with patch.object(api, "_create_shelving_entry_once", side_effect=once), patch.object(api.time, "sleep"):
+		with (
+			patch.object(api, "_create_shelving_entry_once", side_effect=once),
+			patch.object(api.time, "sleep"),
+		):
 			result = api.createShelvingEntry()
 		return result, calls
 
@@ -29,7 +32,7 @@ class UnitTestShelvingDeadlockRetry(UnitTestCase):
 		self.assertEqual(calls, [False, False])
 
 	def test_the_third_try_is_the_last(self):
-		result, calls = self._run(["deadlock", "deadlock", "ok"])
+		_result, calls = self._run(["deadlock", "deadlock", "ok"])
 		self.assertEqual(calls, [False, False, True])
 
 	def test_no_deadlock_runs_once(self):
@@ -41,9 +44,11 @@ class UnitTestShelvingDeadlockRetry(UnitTestCase):
 			raise frappe.QueryDeadlockError("1213")
 
 		frappe.flags.shelving_committed = True
-		with patch.object(api.frappe, "request", frappe._dict(get_json=raises), create=True), patch.object(
-			api.frappe.db, "rollback"
-		), patch.object(api.frappe, "log_error"):
+		with (
+			patch.object(api.frappe, "request", frappe._dict(get_json=raises), create=True),
+			patch.object(api.frappe.db, "rollback"),
+			patch.object(api.frappe, "log_error"),
+		):
 			try:
 				api._create_shelving_entry_once(last_try=False)
 				retried = False
