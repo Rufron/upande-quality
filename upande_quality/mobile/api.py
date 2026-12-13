@@ -7259,6 +7259,129 @@ def clearShelfItem(shelf_item: str | None = None):
 	return {"status": "success", "shelf": row.parent, "cleared": name, "bucket_id": row.bucket_id}
 
 
+@frappe.whitelist(methods=["POST"])
+def reconcileShelvesFromStockTake(stock_take: str | None = None, execute: int | str | None = 0):
+	"""Shelf rows a Cold Store Stock Take contradicts: a bucket the take scanned as Unshelved, or as Shelved on
+	another shelf, that a shelf of the take's cold store still holds. execute=0 lists them with the open Order Pick
+	Lists still pointing at them; execute=1 takes them off their shelves, logged as "Shelf Cleared" (Shelf Clearer
+	role or Administrator). Buckets the take did not scan, and unshelved buckets on no shelf, are left alone.
+	Backs the "Reconcile Shelves" button on the Cold Store Stock Take form."""
+	name = (stock_take or frappe.form_dict.get("stock_take") or "").strip()
+	run = frappe.utils.cint(execute if execute is not None else frappe.form_dict.get("execute"))
+	if not name:
+		return {"success": False, "error": "stock_take is required"}
+	if not frappe.db.exists("Cold Store Stock Take", name):
+		return {"success": False, "error": f"Stock take {name} not found"}
+	if run and frappe.session.user != "Administrator" and "Shelf Clearer" not in frappe.get_roles():
+		return {"success": False, "error": "You need the Shelf Clearer role to remove shelf items."}
+
+	coldstore = frappe.db.get_value("Cold Store Stock Take", name, "coldstore")
+	scanned = {}
+	for b in frappe.get_all(
+		"Cold Store Stock Take Bucket",
+		filters={"parent": name, "parenttype": "Cold Store Stock Take"},
+		fields=["bucket_id", "status", "shelf"],
+	):
+		if b.bucket_id:
+			scanned[str(b.bucket_id).upper()] = b
+
+	stale = []
+	if scanned and coldstore:
+		for si in frappe.get_all(
+			"Shelf Item",
+			filters={"parenttype": "Shelf", "warehouse": coldstore, "bucket_id": ["in", list(scanned)]},
+			fields=[
+				"name",
+				"parent",
+				"bucket_id",
+				"variety",
+				"stem_length",
+				"stem_qty",
+				"harvest_date",
+				"farm",
+				"greenhouse",
+				"warehouse",
+			],
+		):
+			seen = scanned.get(str(si.bucket_id).upper())
+			if seen and not (seen.status == "Shelved" and seen.shelf == si.parent):
+				stale.append(si)
+
+	ids = sorted({si.bucket_id for si in stale})
+	affected = {}
+	if ids:
+		rows = frappe.get_all(
+			"Pick List Item",
+			filters={
+				"bucket": ["in", ids],
+				"parenttype": "Order Pick List",
+				"parentfield": "table_ytkc",
+				"issued": 0,
+			},
+			fields=["parent", "bucket", "shelf", "item_code", "stem_length", "qty", "picked_qty"],
+		)
+		meta = {
+			o.name: o
+			for o in frappe.get_all(
+				"Order Pick List",
+				filters={"name": ["in", list({r.parent for r in rows}) or [""]], "docstatus": ["!=", 2]},
+				fields=["name", "docstatus", "sales_order", "customer", "order_name", "farm", "team"],
+			)
+		}
+		for r in rows:
+			o = meta.get(r.parent)
+			if not o:
+				continue
+			affected.setdefault(str(r.bucket).upper(), []).append(
+				{
+					"opl": r.parent,
+					"docstatus": o.docstatus,
+					"sales_order": o.sales_order,
+					"customer": o.customer,
+					"order_name": o.order_name,
+					"farm": o.farm,
+					"team": o.team,
+					"shelf_on_opl": r.shelf,
+					"item_code": r.item_code,
+					"stem_length": r.stem_length,
+					"qty": r.qty,
+					"picked_qty": r.picked_qty,
+				}
+			)
+	opl_count = len({a["opl"] for lst in affected.values() for a in lst})
+
+	if not run:
+		return {
+			"success": True,
+			"dry_run": True,
+			"coldstore": coldstore,
+			"stale_count": len(stale),
+			"stale": [dict(si, affected_opls=affected.get(str(si.bucket_id).upper(), [])) for si in stale],
+			"affected_opl_count": opl_count,
+		}
+
+	removed = []
+	for si in stale:
+		res = clearShelfItem(si.name)
+		if res.get("status") == "success":
+			removed.append(
+				{
+					"bucket_id": si.bucket_id,
+					"shelf": si.parent,
+					"variety": si.variety,
+					"affected_opls": affected.get(str(si.bucket_id).upper(), []),
+				}
+			)
+	return {
+		"success": True,
+		"dry_run": False,
+		"coldstore": coldstore,
+		"removed_count": len(removed),
+		"removed": removed,
+		"affected_opl_count": opl_count,
+	}
+
+
 @frappe.whitelist(methods=["GET", "POST"])
 def getShelfTraceability(shelf: str | None = None):
 	"""Traceability of a shelf: the buckets on it now (what each holds, since when, the orders holding it) and its
