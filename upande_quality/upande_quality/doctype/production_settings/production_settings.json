@@ -51,6 +51,8 @@
   "quality_b_match_stem_length",
   "quality_b_auto_submit",
   "quality_b_sales_farm",
+  "stock_take_section",
+  "stock_take_shelved_only",
   "packhouse_tab",
   "issuing_packing_section",
   "allow_partial_packing",
@@ -164,6 +166,17 @@
    "fieldtype": "Table",
    "label": "Max Stems Per Bucket (by Item Group)",
    "options": "Harvest Item Group Config"
+  },
+  {
+   "fieldname": "stock_take_section",
+   "fieldtype": "Section Break",
+   "label": "Stock Take"
+  },
+  {
+   "default": "0",
+   "fieldname": "stock_take_shelved_only",
+   "fieldtype": "Check",
+   "label": "Only Buckets Shelved at the Farm"
   },
   {
    "fieldname": "packhouse_tab",
@@ -556,7 +569,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-08 00:00:00.000000",
+ "modified": "2026-12-14 21:06:05.817923",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",

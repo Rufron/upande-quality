@@ -16991,6 +16991,22 @@ def syncStockTakeBuckets():
 					variety_by_se.setdefault(d.parent, d.item_code)
 					qty_by_se[d.parent] = qty_by_se.get(d.parent, 0) + frappe.utils.flt(d.qty)
 
+		# Production Settings > Only Buckets Shelved at the Farm: a bucket is counted only from a shelf of this
+		# farm; one on no shelf, or on another farm's, is to be shelved here first
+		shelved_only = frappe.utils.cint(
+			frappe.db.get_single_value("Production Settings", "stock_take_shelved_only")
+		)
+		shelf_farm = {}
+		if shelved_only and shelved_by_bucket:
+			shelf_farm = dict(
+				frappe.get_all(
+					"Shelf",
+					filters={"name": ["in", list({si.parent for si in shelved_by_bucket.values()})]},
+					fields=["name", "farm"],
+					as_list=True,
+				)
+			)
+
 		now_dt = frappe.utils.now_datetime()
 		name_guess = "{0}-{1}".format(coldstore, stock_take_date)
 		if frappe.db.exists("Cold Store Stock Take", name_guess):
@@ -17017,6 +17033,24 @@ def syncStockTakeBuckets():
 				continue
 
 			si = shelved_by_bucket.get(bucket_id)
+			if shelved_only:
+				on_farm = si and (shelf_farm.get(si.parent) or "").lower() == str(farm).lower()
+				if not on_farm:
+					results.append(
+						{
+							"bucket_id": bucket_id,
+							"status": "failed",
+							"reason": "shelve_first",
+							"message": (
+								"On {0} at {1}: shelve it here first, then scan it again.".format(
+									si.parent, shelf_farm.get(si.parent) or "another farm"
+								)
+								if si
+								else "Not on a shelf: shelve it first, then scan it again."
+							),
+						}
+					)
+					continue
 			if si:
 				status, shelf = "Shelved", si.parent
 				variety, stem_length = si.variety, si.stem_length
