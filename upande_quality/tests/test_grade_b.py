@@ -3,6 +3,7 @@
 import unittest
 from unittest import mock
 
+import frappe
 from frappe.utils import add_days, now_datetime
 
 from upande_quality import grade_b
@@ -85,3 +86,53 @@ class TestGradeBMoveSource(unittest.TestCase):
 		self.assertEqual(line.item_code, "Odilia")
 		self.assertEqual(line.s_warehouse, "Kapkolia Receiving Cold Store - KR")
 		self.assertEqual(line.qty, 20)  # the row says 60, the bucket holds 20
+
+
+class TestGradeBLeavesWithItsBucket(unittest.TestCase):
+	"""A Grade B warehouse holds only the Grade B stems still on a shelf: the rest of a bucket's goes to Rejects."""
+
+	def _close(self, on_shelf, new_cycle=False, on_the_way=False):
+		bal = frappe._dict(
+			bucket_id="B1",
+			item_code="Aqua",
+			warehouse="Kapkolia Grade B - KR",
+			qty=100.0,
+			last_in="2026-12-01 08:00:00",
+		)
+		with (
+			mock.patch.object(grade_b, "_grade_b_balances", return_value=[bal]),
+			mock.patch.object(grade_b, "_new_cycle_since", return_value=new_cycle),
+			mock.patch.object(grade_b, "_on_the_way", return_value=on_the_way),
+			mock.patch.object(grade_b.frappe.db, "sql", return_value=[[on_shelf]]),
+			mock.patch.object(grade_b.frappe.db, "savepoint"),
+			mock.patch.object(grade_b, "_discard_leftover", return_value=None) as discard,
+			mock.patch.object(grade_b, "_mark_closed") as mark,
+		):
+			out = grade_b.close_leftovers(["B1"])
+		return out, discard, mark
+
+	def test_stems_still_on_the_shelf_stay(self):
+		out, discard, _ = self._close(on_shelf=100)
+		self.assertEqual(out["stems"], 0)
+		discard.assert_not_called()
+
+	def test_stems_off_the_shelf_go_out_and_the_rows_close(self):
+		out, discard, mark = self._close(on_shelf=0)
+		self.assertEqual(out["stems"], 100)
+		self.assertEqual(discard.call_args[0][1], 100)
+		mark.assert_called_once_with("B1", "Aqua")
+
+	def test_only_what_left_the_shelf_goes_out(self):
+		out, _discard, mark = self._close(on_shelf=60)
+		self.assertEqual(out["stems"], 40)
+		mark.assert_not_called()
+
+	def test_a_bucket_on_a_truck_keeps_its_stems(self):
+		out, discard, _ = self._close(on_shelf=0, on_the_way=True)
+		self.assertEqual(out["stems"], 0)
+		discard.assert_not_called()
+
+	def test_a_reused_bucket_loses_its_old_grade_b_stems(self):
+		out, _, mark = self._close(on_shelf=100, new_cycle=True)
+		self.assertEqual(out["stems"], 100)
+		mark.assert_called_once()

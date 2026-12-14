@@ -219,7 +219,14 @@ after_migrate = "upande_quality.install.after_migrate"
 doc_events = {
 	"Discard Request": {"on_submit": "upande_quality.grade_b.move_to_grade_b"},
 	"Farm Distance": {"before_save": "upande_quality.transfer_events.compute_farm_distance_via_farms"},
-	"Stock Entry": {"on_submit": "upande_quality.transfer_events.material_transfer_transit_notification"},
+	"Stock Entry": {
+		"on_submit": [
+			"upande_quality.transfer_events.material_transfer_transit_notification",
+			"upande_quality.grade_b.on_stock_entry_submit",
+		]
+	},
+	# a bucket's Grade B stems leave the Grade B warehouse with it
+	"Shelf Item": {"on_trash": "upande_quality.grade_b.on_shelf_item_trash"},
 }
 
 # Scheduled Tasks
@@ -229,6 +236,7 @@ scheduler_events = {
 	"cron": {
 		"0 0 * * *": ["upande_quality.tasks.auto_discard_request"],
 		"5 0 * * *": ["upande_quality.grade_b.refresh_flags"],
+		"30 0 * * *": ["upande_quality.grade_b.close_all_leftovers"],
 		# Latest published OTA / APK of every enabled Mobile App, for the
 		# Mobile App Installs register (who is behind, and what to update to).
 		"0 * * * *": ["upande_quality.mobile.mobile_app.refresh_latest"],

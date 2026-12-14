@@ -78,19 +78,20 @@ def is_due(moved_on):
 	return True
 
 
-def _latest_receiving(bucket_id):
-	rows = frappe.get_all(
-		"Stock Entry",
-		filters={
-			"stock_entry_type": ["in", ["Receiving", "Late Receipt"]],
-			"custom_bucket_id": bucket_id,
-			"docstatus": 1,
-		},
-		fields=["name"],
-		order_by="creation desc",
-		limit=1,
+def _latest_receiving(bucket_id, item_code=None):
+	"""The bucket's latest receiving entry -- of `item_code` when given: a reused bucket's latest receiving can be
+	another variety's, and its first line must not stand in for this one."""
+	params = {"bucket": bucket_id, "item": item_code or ""}
+	rows = frappe.db.sql(
+		"""SELECT se.name FROM `tabStock Entry` se
+		WHERE se.stock_entry_type IN ('Receiving', 'Late Receipt') AND se.custom_bucket_id = %(bucket)s
+		  AND se.docstatus = 1
+		  AND (%(item)s = '' OR EXISTS (SELECT 1 FROM `tabStock Entry Detail` sed
+		       WHERE sed.parent = se.name AND sed.item_code = %(item)s))
+		ORDER BY se.creation DESC LIMIT 1""",
+		params,
 	)
-	return frappe.get_doc("Stock Entry", rows[0].name) if rows else None
+	return frappe.get_doc("Stock Entry", rows[0][0]) if rows else None
 
 
 def _already_discarded(bucket_id, receiving):
@@ -113,7 +114,15 @@ def grade_b_row(bucket_id):
 	rows = frappe.get_all(
 		"Discard Request Bucket",
 		filters={"bucket_id": bucket_id, "parenttype": "Discard Request", "grade_b_entry": ["is", "set"]},
-		fields=["name", "parent", "discarded", "grade_b_moved_on", "grade_b_qty", "grade_b_warehouse"],
+		fields=[
+			"name",
+			"parent",
+			"variety",
+			"discarded",
+			"grade_b_moved_on",
+			"grade_b_qty",
+			"grade_b_warehouse",
+		],
 		order_by="grade_b_moved_on desc",
 		limit=1,
 	)
@@ -156,9 +165,9 @@ def _move_bucket(row, company, farm):
 	variety = row.get("variety")
 	if (variety and _in_grade_b(bucket_id, variety)) or (not variety and grade_b_row(bucket_id)):
 		return "already in Grade B (moved by an earlier request)"
-	receiving = _latest_receiving(bucket_id)
+	receiving = _latest_receiving(bucket_id, variety)
 	if not receiving or not receiving.items:
-		return "no receiving entry"
+		return f"no receiving entry of {variety}" if variety else "no receiving entry"
 	if _already_discarded(bucket_id, receiving):
 		return "already discarded"
 	# the row's own variety: a mixed bucket is received as one line per variety
@@ -283,3 +292,250 @@ def refresh_flags():
 				{"in_grade_b": g, "ready_for_discard": ready},
 				update_modified=False,
 			)
+
+
+# ---- Grade B stock leaves with its bucket ------------------------------------------------------------------------
+# A Grade B warehouse holds exactly the Grade B stems still on a shelf. When a bucket's stems leave the shelf by any
+# road other than the Grade B discard or a Quality B issue -- its Shelf Item removed by a transfer, a reconcile or a
+# stock take, or the bucket reused for a new harvest -- whatever its Grade B warehouse still holds for it goes out to
+# Rejects, as the final discard would have taken it, and its Discard Request rows are marked discarded.
+
+REJECTS = "Rejects"
+#: Stock entries that start a bucket's next life: its Grade B stems from before are gone.
+NEW_CYCLE_TYPES = ("Harvesting", "Receiving", "Late Receipt")
+
+
+def _grade_b_balances(bucket_ids=None):
+	"""[{bucket_id, item_code, warehouse, qty, last_in}] -- each bucket's stems in a Grade B warehouse by its own
+	stock entries, where it holds some; `last_in` is its latest Grade B Transfer."""
+	params = {"type": ENTRY_TYPE}
+	cond = ""
+	if bucket_ids is not None:
+		if not bucket_ids:
+			return []
+		cond = "AND se.custom_bucket_id IN %(buckets)s"
+		params["buckets"] = tuple(bucket_ids)
+	# nosemgrep: frappe-sql-format-injection -- cond is a fixed SQL fragment; every value is bound
+	return frappe.db.sql(
+		f"""SELECT se.custom_bucket_id AS bucket_id, sle.item_code, sle.warehouse, SUM(sle.actual_qty) AS qty,
+		          MAX(CASE WHEN se.stock_entry_type = %(type)s THEN se.creation END) AS last_in
+		FROM `tabStock Ledger Entry` sle
+		JOIN `tabStock Entry` se ON se.name = sle.voucher_no
+		WHERE sle.voucher_type = 'Stock Entry' AND sle.is_cancelled = 0 AND sle.warehouse LIKE '%% Grade B - %%'
+		  AND IFNULL(se.custom_bucket_id, '') != '' {cond}
+		GROUP BY se.custom_bucket_id, sle.item_code, sle.warehouse
+		HAVING SUM(sle.actual_qty) > 0""",
+		params,
+		as_dict=True,
+	)
+
+
+def _new_cycle_since(bucket_id, last_in):
+	"""Was the bucket harvested or received again after it went into Grade B?"""
+	return bool(
+		last_in
+		and frappe.db.sql(
+			"""SELECT 1 FROM `tabStock Entry` WHERE custom_bucket_id = %s AND docstatus = 1
+			AND stock_entry_type IN %s AND creation > %s LIMIT 1""",
+			(bucket_id, NEW_CYCLE_TYPES, last_in),
+		)
+	)
+
+
+def _on_the_way(bucket_id):
+	"""On a trolley or a truck to another farm: off its shelf, not yet on the next one."""
+	return bool(
+		frappe.db.sql(
+			"""SELECT 1 FROM `tabPick List Item` WHERE bucket = %s AND parenttype = 'Order Pick List'
+			AND (IFNULL(in_transit, 0) = 1 OR IFNULL(loaded_in_trolley, 0) = 1)
+			AND IFNULL(issued, 0) = 0 AND IFNULL(shelved, 0) = 0 LIMIT 1""",
+			(bucket_id,),
+		)
+	)
+
+
+def current_warehouse(bucket_id, item_code):
+	"""The Grade B warehouse holding this bucket's current stems of `item_code`, else None -- where shelving it at
+	another farm takes them from."""
+	for b in _grade_b_balances([bucket_id]):
+		if b.item_code == item_code and not _new_cycle_since(bucket_id, b.last_in):
+			return b.warehouse
+	return None
+
+
+def _still_on_shelf(bucket_id, item_code, last_in):
+	"""Stems of this Grade B cycle of the bucket still on a shelf: none once the bucket was harvested or received
+	again after it went into Grade B."""
+	if _new_cycle_since(bucket_id, last_in):
+		return 0.0
+	return flt(
+		frappe.db.sql(
+			"SELECT SUM(stem_qty) FROM `tabShelf Item` WHERE bucket_id = %s AND variety = %s",
+			(bucket_id, item_code),
+		)[0][0]
+	)
+
+
+def _rejects_warehouse(company):
+	abbr = frappe.get_cached_value("Company", company, "abbr")
+	name = f"{REJECTS} - {abbr}"
+	return name if frappe.db.exists("Warehouse", name) else None
+
+
+def _discard_leftover(b, qty):
+	"""Post `qty` of bucket `b`'s stems out of its Grade B warehouse to Rejects, the way the final discard does."""
+	company = frappe.db.get_value("Warehouse", b.warehouse, "company")
+	rejects = _rejects_warehouse(company)
+	if not rejects:
+		return f"no {REJECTS} warehouse for {company}"
+	moved_in = frappe.db.get_value(
+		"Stock Entry",
+		{"stock_entry_type": ENTRY_TYPE, "custom_bucket_id": b.bucket_id, "docstatus": 1},
+		"name",
+		order_by="creation desc",
+	)
+	src = frappe.get_doc("Stock Entry", moved_in) if moved_in else None
+	src_item = next((i for i in (src.items if src else []) if i.item_code == b.item_code), None)
+
+	se = frappe.new_doc("Stock Entry")
+	se.stock_entry_type = "Discard"
+	se.purpose = frappe.db.get_value("Stock Entry Type", "Discard", "purpose") or "Material Transfer"
+	se.company = company
+	se.posting_date = now_datetime().date()
+	se.posting_time = now_datetime().time()
+	se.set_posting_time = 1
+	se.from_warehouse = b.warehouse
+	se.to_warehouse = rejects
+	se.remarks = f"Grade B stems of bucket {b.bucket_id} no longer on a shelf"
+	for f in (
+		"farm",
+		"business_unit",
+		"custom_business_unit",
+		"custom_greenhouse",
+		"custom_stem_length",
+		"custom_harvest_date",
+	):
+		if src and se.meta.has_field(f) and src.get(f) is not None:
+			se.set(f, src.get(f))
+	if se.meta.has_field("custom_bucket_id"):
+		se.custom_bucket_id = b.bucket_id
+	line = se.append("items", {})
+	line.item_code = b.item_code
+	line.qty = qty
+	line.s_warehouse = b.warehouse
+	line.t_warehouse = rejects
+	if src_item:
+		line.uom = src_item.uom
+		line.stock_uom = src_item.stock_uom
+		line.conversion_factor = src_item.conversion_factor
+		line.expense_account = src_item.expense_account
+		line.cost_center = src_item.cost_center
+	line.allow_zero_valuation_rate = 1
+	se.insert(ignore_permissions=True)
+	se.submit()
+	return None
+
+
+def _mark_closed(bucket_id, item_code):
+	"""The bucket's open Grade B rows of `item_code`: its Grade B stems are gone."""
+	for name in frappe.get_all(
+		"Discard Request Bucket",
+		filters={
+			"bucket_id": bucket_id,
+			"variety": item_code,
+			"parenttype": "Discard Request",
+			"grade_b_entry": ["is", "set"],
+			"discarded": 0,
+		},
+		pluck="name",
+	):
+		frappe.db.set_value(
+			"Discard Request Bucket",
+			name,
+			{"discarded": 1, "in_grade_b": 0, "ready_for_discard": 0},
+			update_modified=False,
+		)
+
+
+def close_leftovers(bucket_ids=None, dry_run=False):
+	"""Take out of the Grade B warehouses the stems of `bucket_ids` (every bucket when None) no longer on a shelf.
+	Returns {"closed": [...], "skipped": [...], "stems": n}; with `dry_run` nothing is posted."""
+	closed, skipped, stems = [], [], 0.0
+	for b in _grade_b_balances(bucket_ids):
+		left = flt(b.qty) - _still_on_shelf(b.bucket_id, b.item_code, b.last_in)
+		if left <= 0 or (not _new_cycle_since(b.bucket_id, b.last_in) and _on_the_way(b.bucket_id)):
+			continue
+		row = {"bucket_id": b.bucket_id, "item_code": b.item_code, "warehouse": b.warehouse, "qty": left}
+		if dry_run:
+			closed.append(row)
+			stems += left
+			continue
+		try:
+			frappe.db.savepoint("grade_b_leftover")
+			why = _discard_leftover(b, left)
+			if why:
+				skipped.append({**row, "why": why})
+				continue
+			if left >= flt(b.qty):
+				_mark_closed(b.bucket_id, b.item_code)
+			closed.append(row)
+			stems += left
+		except Exception as e:
+			frappe.db.rollback(save_point="grade_b_leftover")
+			skipped.append({**row, "why": str(e)})
+	if skipped:
+		frappe.log_error(
+			title=f"Grade B leftovers: {len(skipped)} not taken out",
+			message="\n".join(
+				f"{s['bucket_id']} {s['item_code']} {s['warehouse']}: {s['why']}" for s in skipped
+			),
+		)
+	return {"closed": closed, "skipped": skipped, "stems": stems}
+
+
+def close_all_leftovers():
+	"""Nightly: every Grade B warehouse back to what is on the shelves."""
+	close_leftovers()
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit -- scheduled job
+
+
+def _queue_close(bucket_id):
+	if not bucket_id:
+		return
+	frappe.enqueue(
+		"upande_quality.grade_b.close_bucket_leftovers",
+		queue="short",
+		enqueue_after_commit=True,
+		job_id=f"grade_b_leftovers::{str(bucket_id).upper()}",
+		deduplicate=True,
+		bucket_id=bucket_id,
+	)
+
+
+def close_bucket_leftovers(bucket_id):
+	close_leftovers([bucket_id])
+
+
+def on_shelf_item_trash(doc, method=None):
+	"""Shelf Item on_trash: the bucket left this shelf; once the removal is saved, its Grade B stems leave too
+	unless it is still on a shelf (moved within the cold room) or went out by the discard / a Quality B issue."""
+	if doc.get("bucket_id") and _has_grade_b(doc.bucket_id):
+		_queue_close(doc.bucket_id)
+
+
+def on_stock_entry_submit(doc, method=None):
+	"""Stock Entry on_submit: a bucket harvested or received again starts a new life; its old Grade B stems are
+	gone."""
+	bucket_id = doc.get("custom_bucket_id")
+	if doc.stock_entry_type in NEW_CYCLE_TYPES and bucket_id and _has_grade_b(bucket_id):
+		_queue_close(bucket_id)
+
+
+def _has_grade_b(bucket_id):
+	return bool(
+		frappe.db.sql(
+			"""SELECT 1 FROM `tabDiscard Request Bucket` WHERE bucket_id = %s AND parenttype = 'Discard Request'
+			AND IFNULL(grade_b_entry, '') != '' AND IFNULL(discarded, 0) = 0 LIMIT 1""",
+			(bucket_id,),
+		)
+	)

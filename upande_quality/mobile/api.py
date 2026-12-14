@@ -873,6 +873,23 @@ def createDiscardEntry():
 		try:
 			# Get item details from receiving entry
 			recv_item = receiving_doc.items[0]
+			# Grade B stems go out as the variety that went into Grade B: a reused bucket's latest receiving can
+			# be another variety's
+			gb = result.get("grade_b")
+			if gb and gb.get("variety"):
+				recv_item = next(
+					(i for i in receiving_doc.items if i.item_code == gb.variety), None
+				) or frappe._dict(
+					item_code=gb.variety,
+					**frappe.db.get_value(
+						"Item",
+						gb.variety,
+						["item_name", "description", "item_group", "stock_uom"],
+						as_dict=True,
+					),
+					uom=frappe.db.get_value("Item", gb.variety, "stock_uom"),
+					conversion_factor=1,
+				)
 
 			# Create new Stock Entry for discard
 			discard_entry = frappe.new_doc("Stock Entry")
@@ -2616,12 +2633,16 @@ def _create_shelving_entry_once(last_try=True):
 							business_unit = data.get("business_unit") or "Roses"
 							warehouse_by_ri = {}
 							at_arrival = False
+							from upande_quality import grade_b
+
 							for ri in receiving_doc.items:
 								arrival = stock_movement.post_arrival(
 									bucket_id=bucket_id,
 									item_code=ri.item_code,
 									qty=ri.qty,
-									source_warehouse=ri.t_warehouse,
+									# a Grade B bucket's stems are in its farm's Grade B warehouse
+									source_warehouse=grade_b.current_warehouse(bucket_id, ri.item_code)
+									or ri.t_warehouse,
 									business_unit=business_unit,
 									farm=farm,
 									stem_length=stem_length,
