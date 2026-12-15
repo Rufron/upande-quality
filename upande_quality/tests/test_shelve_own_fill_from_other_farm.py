@@ -1,3 +1,4 @@
+from typing import ClassVar
 from unittest.mock import patch
 
 import frappe
@@ -11,7 +12,7 @@ class TestLatestFillIs(UnitTestCase):
 	shelved on its own receiving: the refusal is only for a bucket whose latest fill is other flowers."""
 
 	LATEST = frappe._dict(name="MAT-STE-1", creation="2026-12-14 15:14:05")
-	EXPECT = {"item_code": "Lamira Red", "farm": "Chepsito"}
+	EXPECT: ClassVar[dict] = {"item_code": "Lamira Red", "farm": "Chepsito"}
 
 	def _is(self, items, used_since=False):
 		with patch.object(api.frappe.db, "exists", return_value=used_since) as ex:
