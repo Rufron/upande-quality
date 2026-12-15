@@ -1844,9 +1844,41 @@ def createShelvingEntry():
 	for attempt in range(3):
 		frappe.flags.shelving_committed = False
 		try:
-			return _create_shelving_entry_once(last_try=attempt == 2)
+			out = _create_shelving_entry_once(last_try=attempt == 2)
+			_log_refused_shelving()
+			return out
 		except _ShelvingDeadlock:
 			time.sleep(0.3 * (attempt + 1))
+
+
+def _log_refused_shelving():
+	"""A refused shelving scan, whatever refused it (full shelf, duplicate, no receiving, harvest gap…), on the
+	bucket's journey: when, which shelf, why -- so the shortages can show a bucket someone tried to shelve."""
+	reply = frappe.response.get("data")
+	if not isinstance(reply, dict) or reply.get("status") != "failed":
+		return
+	try:
+		data = frappe.request.get_json() or {}
+	except Exception:
+		data = {}
+	bucket = (reply.get("payload") or {}).get("bucket_id") or data.get("bucket_id")
+	if not bucket:
+		return
+	try:
+		from upande_packhouse.api import transfer_control as tc
+
+		opls = tc.open_transfer_opls(bucket)
+		tc.log_transfer_event(
+			bucket,
+			"Shelving refused",
+			outcome="Refused",
+			opl=opls[0] if opls else None,
+			farm=data.get("farm"),
+			shelf=data.get("shelf_id"),
+			details=reply.get("message") or reply.get("reason"),
+		)
+	except Exception:
+		frappe.log_error("Shelving: refusal not logged", frappe.get_traceback())
 
 
 def _create_shelving_entry_once(last_try=True):
@@ -2371,24 +2403,6 @@ def _create_shelving_entry_once(last_try=True):
 				"message": result.get("message"),
 				"payload": {"shelf_id": data.get("shelf_id"), "bucket_id": data.get("bucket_id")},
 			}
-			# Traceability: a refused shelving of a transfer bucket (wrong farm, already
-			# transferred, duplicate, full shelf…) is recorded on its journey.
-			try:
-				from upande_packhouse.api import transfer_control as tc
-
-				opls = tc.open_transfer_opls(data.get("bucket_id"))
-				if opls or result.get("reason") == "already_transferred":
-					tc.log_transfer_event(
-						data.get("bucket_id"),
-						"Shelving refused",
-						outcome="Refused",
-						opl=opls[0] if opls else None,
-						farm=data.get("farm"),
-						shelf=data.get("shelf_id"),
-						details=result.get("message") or result.get("reason"),
-					)
-			except Exception:
-				frappe.log_error("Shelving: transfer event not logged", frappe.get_traceback())
 		else:
 			bucket_id = data.get("bucket_id")
 			shelf_id = data.get("shelf_id")
