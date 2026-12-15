@@ -1757,6 +1757,39 @@ def _write_shelved_log(shelf_item_row, shelf_id, farm):
 	).insert(ignore_permissions=True)
 
 
+def _latest_fill_is(bucket_id, latest, items, expect):
+	"""True when the bucket's latest receiving is the fill a transfer carries: the same variety, and
+	nothing has issued, discarded or harvested the bucket again since it was received."""
+	if expect["item_code"] not in items.get(latest.name, []):
+		return False
+	return not frappe.db.exists(
+		"Stock Entry",
+		{
+			"custom_bucket_id": bucket_id,
+			"stock_entry_type": ["in", ["Issuing From Cold Store", "Discard", "Harvesting"]],
+			"docstatus": 1,
+			"creation": [">", latest.creation],
+		},
+	)
+
+
+def _harvested_since(bucket_id, receiving):
+	"""True when the bucket was harvested again after `receiving`: that receiving is the previous fill's (ids are
+	reused), not what the bucket holds now."""
+	return bool(
+		receiving
+		and frappe.db.exists(
+			"Stock Entry",
+			{
+				"custom_bucket_id": bucket_id,
+				"stock_entry_type": "Harvesting",
+				"docstatus": 1,
+				"creation": [">", receiving.creation],
+			},
+		)
+	)
+
+
 def _transfer_outlived(bucket_id, row):
 	"""True when an order's waiting transfer of this bucket can no longer be what is scanned: the
 	label was harvested again after the order took the bucket (it went back to the greenhouse), or
@@ -1811,9 +1844,41 @@ def createShelvingEntry():
 	for attempt in range(3):
 		frappe.flags.shelving_committed = False
 		try:
-			return _create_shelving_entry_once(last_try=attempt == 2)
+			out = _create_shelving_entry_once(last_try=attempt == 2)
+			_log_refused_shelving()
+			return out
 		except _ShelvingDeadlock:
 			time.sleep(0.3 * (attempt + 1))
+
+
+def _log_refused_shelving():
+	"""A refused shelving scan, whatever refused it (full shelf, duplicate, no receiving, harvest gap…), on the
+	bucket's journey: when, which shelf, why -- so the shortages can show a bucket someone tried to shelve."""
+	reply = frappe.response.get("data")
+	if not isinstance(reply, dict) or reply.get("status") != "failed":
+		return
+	try:
+		data = frappe.request.get_json() or {}
+	except Exception:
+		data = {}
+	bucket = (reply.get("payload") or {}).get("bucket_id") or data.get("bucket_id")
+	if not bucket:
+		return
+	try:
+		from upande_packhouse.api import transfer_control as tc
+
+		opls = tc.open_transfer_opls(bucket)
+		tc.log_transfer_event(
+			bucket,
+			"Shelving refused",
+			outcome="Refused",
+			opl=opls[0] if opls else None,
+			farm=data.get("farm"),
+			shelf=data.get("shelf_id"),
+			details=reply.get("message") or reply.get("reason"),
+		)
+	except Exception:
+		frappe.log_error("Shelving: refusal not logged", frappe.get_traceback())
 
 
 def _create_shelving_entry_once(last_try=True):
@@ -2063,7 +2128,7 @@ def _create_shelving_entry_once(last_try=True):
 				"custom_bucket_id": bucket_id,
 				"docstatus": 1,
 			},
-			fields=["name", "farm"],
+			fields=["name", "farm", "creation"],
 			order_by="creation desc",
 			limit=20 if expect else 1,
 		)
@@ -2088,6 +2153,10 @@ def _create_shelving_entry_once(last_try=True):
 				if (not expect["farm"] or e.farm == expect["farm"])
 				and expect["item_code"] in items.get(e.name, [])
 			]
+			if not match and _latest_fill_is(bucket_id, entries[0], items, expect):
+				# this fill was received at another farm than the one it left from (taken there
+				# without a transfer): it is still these flowers, and its stock is where it was received
+				match = [entries[0]]
 			if not match:
 				latest = entries[0]
 				result["transfer_mismatch"] = dict(
@@ -2096,6 +2165,11 @@ def _create_shelving_entry_once(last_try=True):
 					latest_item=", ".join(dict.fromkeys(items.get(latest.name, []))),
 				)
 			entries = match
+
+		# harvested again since: the new fill is not received yet, and the previous fill's receiving would shelve
+		# its variety, farm and harvest date
+		if entries and _harvested_since(bucket_id, entries[0]):
+			entries = []
 
 		if entries:
 			try:
@@ -2329,24 +2403,6 @@ def _create_shelving_entry_once(last_try=True):
 				"message": result.get("message"),
 				"payload": {"shelf_id": data.get("shelf_id"), "bucket_id": data.get("bucket_id")},
 			}
-			# Traceability: a refused shelving of a transfer bucket (wrong farm, already
-			# transferred, duplicate, full shelf…) is recorded on its journey.
-			try:
-				from upande_packhouse.api import transfer_control as tc
-
-				opls = tc.open_transfer_opls(data.get("bucket_id"))
-				if opls or result.get("reason") == "already_transferred":
-					tc.log_transfer_event(
-						data.get("bucket_id"),
-						"Shelving refused",
-						outcome="Refused",
-						opl=opls[0] if opls else None,
-						farm=data.get("farm"),
-						shelf=data.get("shelf_id"),
-						details=result.get("message") or result.get("reason"),
-					)
-			except Exception:
-				frappe.log_error("Shelving: transfer event not logged", frappe.get_traceback())
 		else:
 			bucket_id = data.get("bucket_id")
 			shelf_id = data.get("shelf_id")

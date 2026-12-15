@@ -57,6 +57,7 @@
   "packhouse_tab",
   "issuing_packing_section",
   "allow_partial_packing",
+  "partial_packing_min_boxes",
   "pack_waiting_replacement_pct",
   "progressive_issuing",
   "progressive_issuing_from_boxes",
@@ -206,6 +207,14 @@
    "fieldname": "allow_partial_packing",
    "fieldtype": "Check",
    "label": "Allow Partial Packing"
+  },
+  {
+   "default": "1",
+   "depends_on": "allow_partial_packing",
+   "fieldname": "partial_packing_min_boxes",
+   "fieldtype": "Int",
+   "label": "Start Packing From (Boxes)",
+   "non_negative": 1
   },
   {
    "default": "50",
@@ -576,7 +585,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-15 03:51:00.095520",
+ "modified": "2026-12-15 19:30:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
