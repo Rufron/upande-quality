@@ -1757,6 +1757,22 @@ def _write_shelved_log(shelf_item_row, shelf_id, farm):
 	).insert(ignore_permissions=True)
 
 
+def _latest_fill_is(bucket_id, latest, items, expect):
+	"""True when the bucket's latest receiving is the fill a transfer carries: the same variety, and
+	nothing has issued, discarded or harvested the bucket again since it was received."""
+	if expect["item_code"] not in items.get(latest.name, []):
+		return False
+	return not frappe.db.exists(
+		"Stock Entry",
+		{
+			"custom_bucket_id": bucket_id,
+			"stock_entry_type": ["in", ["Issuing From Cold Store", "Discard", "Harvesting"]],
+			"docstatus": 1,
+			"creation": [">", latest.creation],
+		},
+	)
+
+
 def _transfer_outlived(bucket_id, row):
 	"""True when an order's waiting transfer of this bucket can no longer be what is scanned: the
 	label was harvested again after the order took the bucket (it went back to the greenhouse), or
@@ -2063,7 +2079,7 @@ def _create_shelving_entry_once(last_try=True):
 				"custom_bucket_id": bucket_id,
 				"docstatus": 1,
 			},
-			fields=["name", "farm"],
+			fields=["name", "farm", "creation"],
 			order_by="creation desc",
 			limit=20 if expect else 1,
 		)
@@ -2088,6 +2104,10 @@ def _create_shelving_entry_once(last_try=True):
 				if (not expect["farm"] or e.farm == expect["farm"])
 				and expect["item_code"] in items.get(e.name, [])
 			]
+			if not match and _latest_fill_is(bucket_id, entries[0], items, expect):
+				# this fill was received at another farm than the one it left from (taken there
+				# without a transfer): it is still these flowers, and its stock is where it was received
+				match = [entries[0]]
 			if not match:
 				latest = entries[0]
 				result["transfer_mismatch"] = dict(
