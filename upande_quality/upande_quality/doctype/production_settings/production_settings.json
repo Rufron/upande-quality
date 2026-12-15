@@ -20,6 +20,7 @@
   "discard_age_by_item_group",
   "planning_tab",
   "allocation_section",
+  "allocation_open_all_farms",
   "allow_partial_allocation",
   "partial_allocation_release_percent",
   "column_break_alloc",
@@ -51,6 +52,8 @@
   "quality_b_match_stem_length",
   "quality_b_auto_submit",
   "quality_b_sales_farm",
+  "stock_take_section",
+  "stock_take_shelved_only",
   "packhouse_tab",
   "issuing_packing_section",
   "allow_partial_packing",
@@ -164,6 +167,17 @@
    "fieldtype": "Table",
    "label": "Max Stems Per Bucket (by Item Group)",
    "options": "Harvest Item Group Config"
+  },
+  {
+   "fieldname": "stock_take_section",
+   "fieldtype": "Section Break",
+   "label": "Stock Take"
+  },
+  {
+   "default": "0",
+   "fieldname": "stock_take_shelved_only",
+   "fieldtype": "Check",
+   "label": "Only Buckets Shelved at the Farm"
   },
   {
    "fieldname": "packhouse_tab",
@@ -322,6 +336,12 @@
    "fieldname": "allocation_section",
    "fieldtype": "Section Break",
    "label": "Sales Allocation v2"
+  },
+  {
+   "fieldname": "allocation_open_all_farms",
+   "fieldtype": "Table MultiSelect",
+   "label": "Sales Farms That Open With All Their Farms",
+   "options": "Remote Transfer Sales Farm"
   },
   {
    "default": "0",
@@ -556,7 +576,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-08 00:00:00.000000",
+ "modified": "2026-12-15 03:51:00.095520",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",

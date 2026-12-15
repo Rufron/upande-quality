@@ -873,6 +873,23 @@ def createDiscardEntry():
 		try:
 			# Get item details from receiving entry
 			recv_item = receiving_doc.items[0]
+			# Grade B stems go out as the variety that went into Grade B: a reused bucket's latest receiving can
+			# be another variety's
+			gb = result.get("grade_b")
+			if gb and gb.get("variety"):
+				recv_item = next(
+					(i for i in receiving_doc.items if i.item_code == gb.variety), None
+				) or frappe._dict(
+					item_code=gb.variety,
+					**frappe.db.get_value(
+						"Item",
+						gb.variety,
+						["item_name", "description", "item_group", "stock_uom"],
+						as_dict=True,
+					),
+					uom=frappe.db.get_value("Item", gb.variety, "stock_uom"),
+					conversion_factor=1,
+				)
 
 			# Create new Stock Entry for discard
 			discard_entry = frappe.new_doc("Stock Entry")
@@ -2616,12 +2633,16 @@ def _create_shelving_entry_once(last_try=True):
 							business_unit = data.get("business_unit") or "Roses"
 							warehouse_by_ri = {}
 							at_arrival = False
+							from upande_quality import grade_b
+
 							for ri in receiving_doc.items:
 								arrival = stock_movement.post_arrival(
 									bucket_id=bucket_id,
 									item_code=ri.item_code,
 									qty=ri.qty,
-									source_warehouse=ri.t_warehouse,
+									# a Grade B bucket's stems are in its farm's Grade B warehouse
+									source_warehouse=grade_b.current_warehouse(bucket_id, ri.item_code)
+									or ri.t_warehouse,
 									business_unit=business_unit,
 									farm=farm,
 									stem_length=stem_length,
@@ -7257,6 +7278,129 @@ def clearShelfItem(shelf_item: str | None = None):
 		frappe.db.set_value("Shelf", row.parent, "modified", now, update_modified=False)
 	frappe.db.commit()
 	return {"status": "success", "shelf": row.parent, "cleared": name, "bucket_id": row.bucket_id}
+
+
+@frappe.whitelist(methods=["POST"])
+def reconcileShelvesFromStockTake(stock_take: str | None = None, execute: int | str | None = 0):
+	"""Shelf rows a Cold Store Stock Take contradicts: a bucket the take scanned as Unshelved, or as Shelved on
+	another shelf, that a shelf of the take's cold store still holds. execute=0 lists them with the open Order Pick
+	Lists still pointing at them; execute=1 takes them off their shelves, logged as "Shelf Cleared" (Shelf Clearer
+	role or Administrator). Buckets the take did not scan, and unshelved buckets on no shelf, are left alone.
+	Backs the "Reconcile Shelves" button on the Cold Store Stock Take form."""
+	name = (stock_take or frappe.form_dict.get("stock_take") or "").strip()
+	run = frappe.utils.cint(execute if execute is not None else frappe.form_dict.get("execute"))
+	if not name:
+		return {"success": False, "error": "stock_take is required"}
+	if not frappe.db.exists("Cold Store Stock Take", name):
+		return {"success": False, "error": f"Stock take {name} not found"}
+	if run and frappe.session.user != "Administrator" and "Shelf Clearer" not in frappe.get_roles():
+		return {"success": False, "error": "You need the Shelf Clearer role to remove shelf items."}
+
+	coldstore = frappe.db.get_value("Cold Store Stock Take", name, "coldstore")
+	scanned = {}
+	for b in frappe.get_all(
+		"Cold Store Stock Take Bucket",
+		filters={"parent": name, "parenttype": "Cold Store Stock Take"},
+		fields=["bucket_id", "status", "shelf"],
+	):
+		if b.bucket_id:
+			scanned[str(b.bucket_id).upper()] = b
+
+	stale = []
+	if scanned and coldstore:
+		for si in frappe.get_all(
+			"Shelf Item",
+			filters={"parenttype": "Shelf", "warehouse": coldstore, "bucket_id": ["in", list(scanned)]},
+			fields=[
+				"name",
+				"parent",
+				"bucket_id",
+				"variety",
+				"stem_length",
+				"stem_qty",
+				"harvest_date",
+				"farm",
+				"greenhouse",
+				"warehouse",
+			],
+		):
+			seen = scanned.get(str(si.bucket_id).upper())
+			if seen and not (seen.status == "Shelved" and seen.shelf == si.parent):
+				stale.append(si)
+
+	ids = sorted({si.bucket_id for si in stale})
+	affected = {}
+	if ids:
+		rows = frappe.get_all(
+			"Pick List Item",
+			filters={
+				"bucket": ["in", ids],
+				"parenttype": "Order Pick List",
+				"parentfield": "table_ytkc",
+				"issued": 0,
+			},
+			fields=["parent", "bucket", "shelf", "item_code", "stem_length", "qty", "picked_qty"],
+		)
+		meta = {
+			o.name: o
+			for o in frappe.get_all(
+				"Order Pick List",
+				filters={"name": ["in", list({r.parent for r in rows}) or [""]], "docstatus": ["!=", 2]},
+				fields=["name", "docstatus", "sales_order", "customer", "order_name", "farm", "team"],
+			)
+		}
+		for r in rows:
+			o = meta.get(r.parent)
+			if not o:
+				continue
+			affected.setdefault(str(r.bucket).upper(), []).append(
+				{
+					"opl": r.parent,
+					"docstatus": o.docstatus,
+					"sales_order": o.sales_order,
+					"customer": o.customer,
+					"order_name": o.order_name,
+					"farm": o.farm,
+					"team": o.team,
+					"shelf_on_opl": r.shelf,
+					"item_code": r.item_code,
+					"stem_length": r.stem_length,
+					"qty": r.qty,
+					"picked_qty": r.picked_qty,
+				}
+			)
+	opl_count = len({a["opl"] for lst in affected.values() for a in lst})
+
+	if not run:
+		return {
+			"success": True,
+			"dry_run": True,
+			"coldstore": coldstore,
+			"stale_count": len(stale),
+			"stale": [dict(si, affected_opls=affected.get(str(si.bucket_id).upper(), [])) for si in stale],
+			"affected_opl_count": opl_count,
+		}
+
+	removed = []
+	for si in stale:
+		res = clearShelfItem(si.name)
+		if res.get("status") == "success":
+			removed.append(
+				{
+					"bucket_id": si.bucket_id,
+					"shelf": si.parent,
+					"variety": si.variety,
+					"affected_opls": affected.get(str(si.bucket_id).upper(), []),
+				}
+			)
+	return {
+		"success": True,
+		"dry_run": False,
+		"coldstore": coldstore,
+		"removed_count": len(removed),
+		"removed": removed,
+		"affected_opl_count": opl_count,
+	}
 
 
 @frappe.whitelist(methods=["GET", "POST"])
@@ -16847,6 +16991,22 @@ def syncStockTakeBuckets():
 					variety_by_se.setdefault(d.parent, d.item_code)
 					qty_by_se[d.parent] = qty_by_se.get(d.parent, 0) + frappe.utils.flt(d.qty)
 
+		# Production Settings > Only Buckets Shelved at the Farm: a bucket is counted only from a shelf of this
+		# farm; one on no shelf, or on another farm's, is to be shelved here first
+		shelved_only = frappe.utils.cint(
+			frappe.db.get_single_value("Production Settings", "stock_take_shelved_only")
+		)
+		shelf_farm = {}
+		if shelved_only and shelved_by_bucket:
+			shelf_farm = dict(
+				frappe.get_all(
+					"Shelf",
+					filters={"name": ["in", list({si.parent for si in shelved_by_bucket.values()})]},
+					fields=["name", "farm"],
+					as_list=True,
+				)
+			)
+
 		now_dt = frappe.utils.now_datetime()
 		name_guess = "{0}-{1}".format(coldstore, stock_take_date)
 		if frappe.db.exists("Cold Store Stock Take", name_guess):
@@ -16873,6 +17033,24 @@ def syncStockTakeBuckets():
 				continue
 
 			si = shelved_by_bucket.get(bucket_id)
+			if shelved_only:
+				on_farm = si and (shelf_farm.get(si.parent) or "").lower() == str(farm).lower()
+				if not on_farm:
+					results.append(
+						{
+							"bucket_id": bucket_id,
+							"status": "failed",
+							"reason": "shelve_first",
+							"message": (
+								"On {0} at {1}: shelve it here first, then scan it again.".format(
+									si.parent, shelf_farm.get(si.parent) or "another farm"
+								)
+								if si
+								else "Not on a shelf: shelve it first, then scan it again."
+							),
+						}
+					)
+					continue
 			if si:
 				status, shelf = "Shelved", si.parent
 				variety, stem_length = si.variety, si.stem_length
