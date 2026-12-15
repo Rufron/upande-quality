@@ -1773,6 +1773,23 @@ def _latest_fill_is(bucket_id, latest, items, expect):
 	)
 
 
+def _harvested_since(bucket_id, receiving):
+	"""True when the bucket was harvested again after `receiving`: that receiving is the previous fill's (ids are
+	reused), not what the bucket holds now."""
+	return bool(
+		receiving
+		and frappe.db.exists(
+			"Stock Entry",
+			{
+				"custom_bucket_id": bucket_id,
+				"stock_entry_type": "Harvesting",
+				"docstatus": 1,
+				"creation": [">", receiving.creation],
+			},
+		)
+	)
+
+
 def _transfer_outlived(bucket_id, row):
 	"""True when an order's waiting transfer of this bucket can no longer be what is scanned: the
 	label was harvested again after the order took the bucket (it went back to the greenhouse), or
@@ -2116,6 +2133,11 @@ def _create_shelving_entry_once(last_try=True):
 					latest_item=", ".join(dict.fromkeys(items.get(latest.name, []))),
 				)
 			entries = match
+
+		# harvested again since: the new fill is not received yet, and the previous fill's receiving would shelve
+		# its variety, farm and harvest date
+		if entries and _harvested_since(bucket_id, entries[0]):
+			entries = []
 
 		if entries:
 			try:

@@ -30,3 +30,28 @@ class TestLatestFillIs(UnitTestCase):
 		got, ex = self._is({"MAT-STE-1": ["Lamira Red"]}, used_since=True)
 		self.assertFalse(got)
 		self.assertEqual(ex.call_args[0][1]["creation"], [">", self.LATEST.creation])
+
+
+class TestHarvestedSince(UnitTestCase):
+	"""K6RWXR: Nightingale received at Kapkolia on 11 Dec and issued; harvested again at Simotwo as Fuchsiana on
+	14 Dec and shelved before that harvest was received. The 11 Dec receiving is not what it holds."""
+
+	RECEIVING = frappe._dict(name="MAT-STE-OLD", creation="2026-12-11 15:13:05")
+
+	def _since(self, harvested):
+		with patch.object(api.frappe.db, "exists", return_value=harvested) as ex:
+			got = api._harvested_since("K6RWXR", self.RECEIVING)
+		return got, ex
+
+	def test_harvested_after_the_receiving_is_a_new_fill(self):
+		got, ex = self._since(True)
+		self.assertTrue(got)
+		f = ex.call_args[0][1]
+		self.assertEqual(f["stock_entry_type"], "Harvesting")
+		self.assertEqual(f["creation"], [">", self.RECEIVING.creation])
+
+	def test_not_harvested_since_is_this_fill(self):
+		self.assertFalse(self._since(False)[0])
+
+	def test_no_receiving(self):
+		self.assertFalse(api._harvested_since("K6RWXR", None))
