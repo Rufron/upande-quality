@@ -20,6 +20,7 @@
   "discard_age_by_item_group",
   "planning_tab",
   "allocation_section",
+  "allocation_open_all_farms",
   "allow_partial_allocation",
   "partial_allocation_release_percent",
   "column_break_alloc",
@@ -337,6 +338,12 @@
    "label": "Sales Allocation v2"
   },
   {
+   "fieldname": "allocation_open_all_farms",
+   "fieldtype": "Table MultiSelect",
+   "label": "Sales Farms That Open With All Their Farms",
+   "options": "Remote Transfer Sales Farm"
+  },
+  {
    "default": "0",
    "fieldname": "hide_allocation_planning_sequence",
    "fieldtype": "Check",
@@ -569,7 +576,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-14 21:06:05.817923",
+ "modified": "2026-12-15 03:51:00.095520",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
