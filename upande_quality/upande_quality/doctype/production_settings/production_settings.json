@@ -22,7 +22,7 @@
   "allocation_section",
   "allocation_open_all_farms",
   "allow_partial_allocation",
-  "partial_allocation_release_percent",
+  "partial_allocation_min_boxes",
   "column_break_alloc",
   "hide_allocation_planning_team",
   "hide_allocation_planning_sequence",
@@ -52,18 +52,20 @@
   "quality_b_match_stem_length",
   "quality_b_auto_submit",
   "quality_b_sales_farm",
+  "quality_b_stem_price",
+  "quality_b_price_list",
   "stock_take_section",
   "stock_take_shelved_only",
   "packhouse_tab",
   "issuing_packing_section",
   "allow_partial_packing",
   "partial_packing_min_boxes",
-  "pack_waiting_replacement_pct",
   "progressive_issuing",
   "progressive_issuing_from_boxes",
   "column_break_ip",
   "allow_issue_out_of_sequence",
   "allow_pack_out_of_sequence",
+  "enable_issue_offline",
   "scheduling_section",
   "takt_time",
   "dispatch_invoicing_section",
@@ -85,6 +87,7 @@
   "production_tab",
   "harvesting_section",
   "harvest_item_group_config",
+  "receiving_control_points",
   "harvest_entry_section",
   "enable_head_size_mandatory",
   "column_break_bktc",
@@ -170,6 +173,12 @@
    "options": "Harvest Item Group Config"
   },
   {
+   "fieldname": "receiving_control_points",
+   "fieldtype": "Table",
+   "label": "Receiving Control Points",
+   "options": "Receiving Control Point"
+  },
+  {
    "fieldname": "stock_take_section",
    "fieldtype": "Section Break",
    "label": "Stock Take"
@@ -204,6 +213,12 @@
   },
   {
    "default": "0",
+   "fieldname": "enable_issue_offline",
+   "fieldtype": "Check",
+   "label": "Enable Issue Offline"
+  },
+  {
+   "default": "0",
    "fieldname": "allow_partial_packing",
    "fieldtype": "Check",
    "label": "Allow Partial Packing"
@@ -217,23 +232,17 @@
    "non_negative": 1
   },
   {
-   "default": "50",
-   "fieldname": "pack_waiting_replacement_pct",
-   "fieldtype": "Percent",
-   "label": "Pack While Waiting for a Replacement From (%)"
-  },
-  {
+   "default": "0",
    "fieldname": "progressive_issuing",
    "fieldtype": "Check",
-   "label": "Progressive Issuing",
-   "default": "0"
+   "label": "Progressive Issuing"
   },
   {
+   "default": "10",
+   "depends_on": "eval:doc.progressive_issuing",
    "fieldname": "progressive_issuing_from_boxes",
    "fieldtype": "Int",
-   "label": "Start Issuing From (Boxes)",
-   "default": "10",
-   "depends_on": "eval:doc.progressive_issuing"
+   "label": "Start Issuing From (Boxes)"
   },
   {
    "fieldname": "column_break_ip",
@@ -296,10 +305,10 @@
    "label": "Show Not Scheduled Orders in the App Bucket Requests"
   },
   {
+   "default": "0",
    "fieldname": "group_bucket_requests_by_team",
    "fieldtype": "Check",
-   "label": "Group App Bucket Requests by Team",
-   "default": "0"
+   "label": "Group App Bucket Requests by Team"
   },
   {
    "default": "0",
@@ -392,11 +401,11 @@
    "label": "Allow Partial Allocation"
   },
   {
-   "default": "0",
+   "default": "1",
    "depends_on": "eval:doc.allow_partial_allocation",
-   "fieldname": "partial_allocation_release_percent",
-   "fieldtype": "Percent",
-   "label": "Release once this % of an order's boxes is complete",
+   "fieldname": "partial_allocation_min_boxes",
+   "fieldtype": "Int",
+   "label": "Release From (Boxes)",
    "non_negative": 1
   },
   {
@@ -569,23 +578,37 @@
    "label": "Same Stem Length Too"
   },
   {
+   "default": "0",
    "fieldname": "quality_b_auto_submit",
    "fieldtype": "Check",
-   "default": "0",
    "label": "Submit Webstore Orders When Placed"
   },
   {
    "fieldname": "quality_b_sales_farm",
    "fieldtype": "Link",
-   "options": "Farm",
-   "label": "Quality B Sales Farm"
+   "label": "Quality B Sales Farm",
+   "options": "Farm"
+  },
+  {
+   "default": "2",
+   "fieldname": "quality_b_stem_price",
+   "fieldtype": "Currency",
+   "label": "Quality B Price per Stem",
+   "non_negative": 1,
+   "options": "KES"
+  },
+  {
+   "fieldname": "quality_b_price_list",
+   "fieldtype": "Link",
+   "label": "Quality B Price List",
+   "options": "Price List"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-15 19:30:00.000000",
+ "modified": "2026-12-17 02:30:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
