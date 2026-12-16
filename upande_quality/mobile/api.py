@@ -7706,7 +7706,34 @@ def gradingReplacementOptions():
 								"error": "Cannot determine stem length / farm for this order line."
 							}
 
-						if stem_length and farm:
+						if stem_length and farm and _quality_b_opl(order_pick_list):
+							# a Quality B order's stems come from Grade B buckets only, never fresh stock
+							candidates = _quality_b_candidates(
+								{
+									"parent": order_pick_list,
+									"bucket": destination_bucket,
+									"item_code": variety,
+									"stem_length": stem_length,
+									"stock_qty": conv,
+								},
+								farm,
+							)
+							frappe.response["data"] = {
+								"supported": True,
+								"item_group": item_group,
+								"pick_list_item": pick_list_item,
+								"destination_bucket": destination_bucket,
+								"conversion_factor": int(conv),
+								"criteria": {
+									"variety": variety,
+									"stem_length": stem_length,
+									"farm": farm,
+									"grade_b": 1,
+								},
+								"candidates": candidates,
+								"count": len(candidates),
+							}
+						elif stem_length and farm:
 							discard_age = discard_age_for(variety)
 							max_age = farm_max_age(farm)
 							today = frappe.utils.nowdate()
@@ -8159,6 +8186,45 @@ def listPendingReshelving():
 		frappe.response["data"] = {"error": str(e)}
 
 
+def _quality_b_opl(opl_name):
+	"""A Quality B (webstore) pick list: it is replaced from Grade B buckets only, never fresh stock."""
+	try:
+		from upande_packhouse.quality_b import is_quality_b_opl
+	except ImportError:
+		return False
+	return bool(opl_name) and is_quality_b_opl(opl_name)
+
+
+def _quality_b_candidates(pli, farm):
+	"""listReplacementCandidates for a Quality B pick list's bucket: its free Grade B buckets."""
+	from upande_packhouse.quality_b import replacement_candidates
+
+	anchor = frappe._dict(
+		parent=pli.get("parent"),
+		bucket=pli.get("bucket") or "",
+		item_code=pli.get("item_code"),
+		stem_length=pli.get("stem_length") or "",
+	)
+	return [
+		{
+			"bucket_id": c.bucket_id or "",
+			"shelf": c.shelf or "",
+			"shelf_item": "",
+			"variety": c.variety or "",
+			"stem_length": c.stem_length or "",
+			"stem_qty": float(c.stem_qty or 0) or None,
+			"allocated_qty": 0.0,
+			"available_qty": float(c.available_qty or 0),
+			"greenhouse": "",
+			"warehouse": c.warehouse or "",
+			"date_added": str(c.harvest_date or "").split(" ")[0],
+			"age_days": None,
+			"grade_b": 1,
+		}
+		for c in replacement_candidates(anchor, farm, frappe.utils.flt(pli.get("stock_qty")), limit=100)
+	]
+
+
 @frappe.whitelist()
 def listReplacementCandidates():
 	data = frappe.request.get_json()
@@ -8216,7 +8282,17 @@ def listReplacementCandidates():
 				pli_rows = frappe.get_all(
 					"Pick List Item",
 					filters={"bucket": bucket_id},
-					fields=["item_code", "stem_length", "shelf", "warehouse"],
+					fields=[
+						"item_code",
+						"stem_length",
+						"shelf",
+						"warehouse",
+						"parent",
+						"parenttype",
+						"stock_qty",
+						"bucket",
+						"issued",
+					],
 					order_by="creation desc",
 					limit=1,
 				)
@@ -8257,7 +8333,25 @@ def listReplacementCandidates():
 						"error": "Cannot determine variety/length/farm for bucket " + bucket_id
 					}
 
-				if variety and stem_length and farm:
+				quality_b = (
+					pli_rows
+					and pli_rows[0].get("parenttype") == "Order Pick List"
+					and not frappe.utils.cint(pli_rows[0].get("issued"))
+					and _quality_b_opl(pli_rows[0].get("parent"))
+				)
+				if quality_b and variety and farm:
+					candidates = _quality_b_candidates(pli_rows[0], farm)
+					frappe.response["data"] = {
+						"criteria": {
+							"variety": variety,
+							"stem_length": stem_length,
+							"farm": farm,
+							"grade_b": 1,
+						},
+						"candidates": candidates,
+						"count": len(candidates),
+					}
+				elif variety and stem_length and farm:
 					discard_age = discard_age_for(variety)
 					max_age = farm_max_age(farm)
 					today = frappe.utils.nowdate()
@@ -9456,6 +9550,32 @@ def replaceBucket():
 				if pli_rows and (requested_pli or len(pli_rows) == 1):
 					pli = pli_rows[0]
 					opl_name = pli.get("parent")
+					# a Quality B pick list is replaced from Grade B buckets only, never fresh stock
+					if pli.get("parenttype") == "Order Pick List" and _quality_b_opl(opl_name):
+						from upande_packhouse.quality_b import replace_row
+
+						res = replace_row(
+							pli["name"], requested_new_bucket or None, reason=data.get("reason")
+						)
+						if not res.get("success"):
+							frappe.db.rollback()
+							frappe.response["http_status_code"] = 404
+							frappe.response["data"] = {"error": res.get("message")}
+							return
+						frappe.db.commit()
+						frappe.response["data"] = {
+							"status": "success",
+							"message": res.get("message"),
+							"old_bucket": res.get("old_bucket") or bucket_id,
+							"new_bucket": res.get("new_bucket"),
+							"opl": opl_name,
+							"sale_order_item": pli.get("custom_sale_order_item"),
+							"variety": pli.get("item_code") or "",
+							"stem_length": pli.get("stem_length") or "",
+							"farm": "",
+							"grade_b": 1,
+						}
+						return
 					sale_order_item = pli.get("custom_sale_order_item")
 					so_name = pli.get("sales_order")
 					variety = pli.get("item_code") or ""

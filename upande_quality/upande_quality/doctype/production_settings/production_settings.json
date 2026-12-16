@@ -52,6 +52,8 @@
   "quality_b_match_stem_length",
   "quality_b_auto_submit",
   "quality_b_sales_farm",
+  "quality_b_stem_price",
+  "quality_b_price_list",
   "stock_take_section",
   "stock_take_shelved_only",
   "packhouse_tab",
@@ -586,13 +588,28 @@
    "fieldtype": "Link",
    "options": "Farm",
    "label": "Quality B Sales Farm"
+  },
+  {
+   "default": "2",
+   "fieldname": "quality_b_stem_price",
+   "fieldtype": "Currency",
+   "label": "Quality B Price per Stem",
+   "options": "KES",
+   "non_negative": 1
+  },
+  {
+   "default": "Standard Selling",
+   "fieldname": "quality_b_price_list",
+   "fieldtype": "Link",
+   "label": "Quality B Price List",
+   "options": "Price List"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-17 01:00:00.000000",
+ "modified": "2026-12-17 01:10:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
