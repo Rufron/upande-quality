@@ -84,6 +84,7 @@
   "production_tab",
   "harvesting_section",
   "harvest_item_group_config",
+  "receiving_control_points",
   "harvest_entry_section",
   "enable_head_size_mandatory",
   "column_break_bktc",
@@ -167,6 +168,12 @@
    "fieldtype": "Table",
    "label": "Max Stems Per Bucket (by Item Group)",
    "options": "Harvest Item Group Config"
+  },
+  {
+   "fieldname": "receiving_control_points",
+   "fieldtype": "Table",
+   "label": "Receiving Control Points",
+   "options": "Receiving Control Point"
   },
   {
    "fieldname": "stock_take_section",
@@ -578,7 +585,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-16 22:30:00.000000",
+ "modified": "2026-12-17 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",

@@ -1490,8 +1490,15 @@ def createReceivingStockEntry():
 		company = farm_doc.company
 		abbr = frappe.db.get_value("Company", company, "abbr")
 		cost_center = frappe.db.get_value("Company", company, "cost_center") or ("Main - " + str(abbr))
-		# Per-farm receiving cold store (created once as setup; not auto-made here).
-		to_warehouse = str(farm) + " Receiving Cold Store - " + str(abbr)
+		# Per-farm receiving cold store (created once as setup; not auto-made here) -- or the cold room
+		# Production Settings > Receiving Control Points names for this greenhouse (and its variety's item group):
+		# QC'd here, kept there
+		from upande_quality.receiving_points import receiving_farm
+
+		first_variety = next(iter(sorted(v for (v, _length) in variety_length_qty)), None)
+		to_warehouse = (
+			str(receiving_farm(greenhouse, first_variety) or farm) + " Receiving Cold Store - " + str(abbr)
+		)
 
 		posting_date2 = frappe.utils.getdate(harvest_date)
 		curr_date = frappe.utils.getdate(frappe.utils.nowdate())
