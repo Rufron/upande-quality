@@ -63,6 +63,7 @@
   "column_break_ip",
   "allow_issue_out_of_sequence",
   "allow_pack_out_of_sequence",
+  "enable_issue_offline",
   "scheduling_section",
   "takt_time",
   "dispatch_invoicing_section",
@@ -207,6 +208,12 @@
    "fieldname": "allow_pack_out_of_sequence",
    "fieldtype": "Check",
    "label": "Allow Packing Out of Schedule Order"
+  },
+  {
+   "default": "0",
+   "fieldname": "enable_issue_offline",
+   "fieldtype": "Check",
+   "label": "Enable Issue Offline"
   },
   {
    "default": "0",
@@ -585,7 +592,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-17 00:00:00.000000",
+ "modified": "2026-12-17 01:00:00.000000",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",
