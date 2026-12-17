@@ -16,7 +16,7 @@ def _shelf(bucket, since, variety="Mirabel"):
 
 
 class TestShelfBuckets(unittest.TestCase):
-	def _run(self, shelf_rows, allocations, age=6, processed=(), quality_b=0):
+	def _run(self, shelf_rows, allocations, age=6, processed=(), quality_b=0, released=()):
 		resolver = lambda _item=None: age  # noqa: E731
 
 		def sql(query, *a, **k):
@@ -26,7 +26,7 @@ class TestShelfBuckets(unittest.TestCase):
 				return [frappe._dict(bucket=b, sales_order=so) for b, so in processed]
 			return shelf_rows
 
-		fake = SimpleNamespace(db=SimpleNamespace(sql=sql))
+		fake = SimpleNamespace(db=SimpleNamespace(sql=sql, sql_list=lambda *a, **k: list(released)))
 		with (
 			patch.object(discard, "frappe", fake),
 			patch.object(discard, "discard_age_resolver", return_value=resolver),
@@ -51,6 +51,24 @@ class TestShelfBuckets(unittest.TestCase):
 		# discard age 5 + Quality B 1: older than 6 days
 		self.assertFalse(self._run([_shelf("f6", "2026-11-05")], [], age=5, quality_b=1)["F6"].discardable)
 		self.assertTrue(self._run([_shelf("f7", "2026-11-04")], [], age=5, quality_b=1)["F7"].discardable)
+
+	def test_released_from_an_order_in_the_last_day_is_not(self):
+		out = self._run([_shelf("s1", "2026-11-01")], [], released=["s1"])
+		self.assertFalse(out["S1"].discardable)
+		self.assertTrue(self._run([_shelf("s1", "2026-11-01")], [])["S1"].discardable)
+
+	def test_its_order_delivery_date_passing_tonight_is_not(self):
+		line = {
+			"bucket_id": "s2",
+			"harvest_date": "2026-11-01",
+			"sales_order": "SO-1",
+			"sales_order_item": "SOI-1",
+			"quantity_allocated": 100,
+			"delivery_date": "2026-11-10",
+		}
+		self.assertFalse(self._run([_shelf("s2", "2026-11-01")], [line])["S2"].discardable)
+		line["delivery_date"] = "2026-11-08"
+		self.assertTrue(self._run([_shelf("s2", "2026-11-01")], [line])["S2"].discardable)
 
 	def test_too_young_is_not(self):
 		self.assertFalse(self._run([_shelf("a1", "2026-11-06")], [])["A1"].discardable)

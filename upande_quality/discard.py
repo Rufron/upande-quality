@@ -14,7 +14,7 @@ released (release_past_due): the bucket comes off the order's pick list, with a 
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, date_diff, getdate, nowdate
+from frappe.utils import add_days, date_diff, getdate, now_datetime, nowdate
 
 from upande_quality.grade_b import grade_b_days
 from upande_quality.upande_quality.doctype.production_settings.production_settings import (
@@ -69,6 +69,7 @@ def shelf_buckets(farms=None):
 	# the current harvest (harvested no earlier than the bucket's age date) count. A line for an order whose
 	# delivery date has passed is set aside in `past_due`; it holds the bucket only once issued or boxed.
 	today_s = str(today)
+	yesterday_s = str(add_days(today, -1))
 	for a in frappe.db.sql(
 		"""SELECT bas.bucket_id, bas.harvest_date, bas.item_code, bas.stem_length,
 			ba.sales_order, ba.sales_order_item, ba.quantity_allocated, so.delivery_date
@@ -84,13 +85,35 @@ def shelf_buckets(farms=None):
 			continue
 		if a.sales_order_item and a.delivery_date and str(a.delivery_date) < today_s:
 			b.past_due.append(a)
+			if str(a.delivery_date) >= yesterday_s:
+				b.went_stale = True  # its order's delivery date passed this midnight
 		else:
 			b.allocated = True
 	_held_by_processed(out)
+	for key in released_since(add_days(now_datetime(), -1)):
+		if key in out:
+			out[
+				key
+			].went_stale = True  # its allocation was released in the last day (the nightly stale release)
 
 	for b in out.values():
-		b.discardable = not b.allocated and b.age_days > b.discard_after
+		# a bucket that went stale tonight goes back to allocation first, never straight to a discard request
+		b.discardable = not b.allocated and not b.get("went_stale") and b.age_days > b.discard_after
 	return out
+
+
+def released_since(since):
+	"""Buckets (upper case) whose allocation was released since then: every release sends the allocated stems back
+	from the order's Sold warehouse with an "Unallocated from <line>" transfer."""
+	return {
+		str(b or "").upper()
+		for b in frappe.db.sql_list(
+			"""SELECT DISTINCT custom_bucket_id FROM `tabStock Entry`
+			WHERE docstatus = 1 AND creation >= %s AND remarks LIKE 'Unallocated from %%'""",
+			since,
+		)
+		if b
+	}
 
 
 def _held_by_processed(out):

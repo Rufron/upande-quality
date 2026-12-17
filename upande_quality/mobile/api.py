@@ -9097,382 +9097,219 @@ def moveBunch():
 
 @frappe.whitelist()
 def releaseFromQuarantine():
+	"""Release one bucket from quarantine: every stem of every variety leaves quarantine in one submit (see
+	_resolve_bucket_quarantine for where each goes)."""
 	data = frappe.request.get_json()
-
-	bucket_id = data.get("bucket_id", "")
-	action = data.get("action", "")
-	stems_to_release = data.get("stems_to_release")
+	bucket_id = (data.get("bucket_id") or "").strip()
 	batch_no = data.get("batch_no", "")
-
+	action = data.get("action", "")
 	if not bucket_id:
 		frappe.throw("bucket_id is required")
-
 	if not batch_no:
 		frappe.throw("batch_no is required")
+	if action not in QUARANTINE_ACTIONS:
+		frappe.throw("action must be one of: " + ", ".join(QUARANTINE_ACTIONS))
+	try:
+		res = _resolve_bucket_quarantine(bucket_id, batch_no, action, data.get("stems_to_release"))
+	except ValueError as e:
+		frappe.throw(str(e))
+	frappe.db.commit()
 
-	if action not in ("accept", "reject"):
-		frappe.throw("action must be 'accept' or 'reject'")
+	frappe.response["status"] = "success"
+	frappe.response["message"] = "Bucket %s (Batch: %s): %s." % (res["bucket_id"], batch_no, res["detail"])
+	frappe.response["stock_entries"] = res["stock_entries"]
+	frappe.response["stock_entry"] = res["stock_entries"][0] if res["stock_entries"] else None
+	frappe.response["accepted_stems"] = res["accepted_stems"]
+	frappe.response["rejected_stems"] = res["rejected_stems"]
+	frappe.response["stems_released"] = res["accepted_stems"]
+	frappe.response["remaining_in_quarantine"] = res["remaining_in_quarantine"]
+	frappe.response["target_warehouse"] = res["target_warehouse"]
+	frappe.response["rejects_warehouse"] = res["rejects_warehouse"]
 
-	ACCEPTED_STORAGE = "Kapkolia Receiving Storage - KR"
 
-	bucket_id_lower = bucket_id.strip().lower()
-	bucket_id_upper = bucket_id.strip().upper()
+#: Where a quarantined stem goes once QC decides: (stock entry type, target warehouse key).
+QUARANTINE_ACTIONS = {
+	"accept": ("Quarantine Accept", "cold_store"),
+	"reject": ("Quarantine Rejects", "rejects"),
+	"receiving_reject": ("Quarantine Rejects", "receiving_rejects"),
+	"discard": ("Discard", "rejects"),
+}
+RECEIVING_REJECTS_WAREHOUSE = "Kapkolia Receiving Quality B - KR"
 
-	CONTINUITY_FIELDS = ["custom_greenhouse", "custom_harvester"]
 
-	def build_movement(stock_entry_type, purpose, s_warehouse, t_warehouse, qty, entry):
-		item = {
-			"item_code": entry.item_code or "",
-			"item_name": entry.item_name or "",
-			"qty": qty,
-			"transfer_qty": qty,
-			"uom": "Stems",
-			"stock_uom": "Stems",
-			"conversion_factor": 1.0,
-			"s_warehouse": s_warehouse,
-			"cost_center": entry.cost_center or "",
-			"basic_rate": entry.basic_rate or 0,
-			"basic_amount": qty * (entry.basic_rate or 0),
-			"allow_zero_valuation_rate": 1,
-		}
-		if t_warehouse:
-			item["t_warehouse"] = t_warehouse
-
-		se_data = {
-			"doctype": "Stock Entry",
-			"stock_entry_type": stock_entry_type,
-			"purpose": purpose,
-			"custom_bucket_id": bucket_id_lower,
-			"custom_harvest_batch_no": entry.get("custom_harvest_batch_no") or "",
-			"custom_receiving_batch_id": batch_no,
-			"company": entry.company or "",
-			"posting_date": frappe.utils.nowdate(),
-			"posting_time": frappe.utils.nowtime(),
-			"set_posting_time": 1,
-			"items": [item],
-		}
-		for field in CONTINUITY_FIELDS:
-			if entry.get(field):
-				se_data[field] = entry.get(field)
-
-		se_doc = frappe.get_doc(se_data)
-		# Skip link checks so a missing continuity master (e.g. Harvester) never
-		# aborts the quarantine release; mirrors the batch-quality stock moves.
-		se_doc.flags.ignore_links = True
-		se_doc.insert(ignore_permissions=True)
-		se_doc.submit()
-		return se_doc
-
-	# Step 1: all submitted stock entries for this bucket + batch (one indexed query).
-	all_entries = frappe.db.sql(
+def _stems_held_in(bucket_id, batch_no, item_code, warehouse):
+	"""Stems of this variety that this bucket's receiving batch moved into the warehouse and has not moved out."""
+	if not (bucket_id and batch_no and item_code and warehouse):
+		return 0
+	row = frappe.db.sql(
 		"""
-        SELECT se.name, se.stock_entry_type,
-               sei.qty, sei.item_code, sei.item_name,
-               sei.s_warehouse, sei.t_warehouse,
-               sei.cost_center, sei.basic_rate,
-               se.company, se.custom_receiving_batch_id,
-               se.custom_greenhouse, se.custom_harvester,
-               se.creation
-        FROM `tabStock Entry` se
-        JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
-        WHERE se.custom_bucket_id = %s
-            AND se.custom_receiving_batch_id = %s
-            AND se.docstatus = 1
-        ORDER BY se.creation DESC
-    """,
-		(bucket_id_lower, batch_no),
-		as_dict=1,
+		SELECT SUM(CASE WHEN sei.t_warehouse = %(wh)s THEN sei.qty ELSE 0 END)
+		     - SUM(CASE WHEN sei.s_warehouse = %(wh)s THEN sei.qty ELSE 0 END)
+		FROM `tabStock Entry` se
+		JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
+		WHERE se.custom_bucket_id = %(bucket)s AND se.custom_receiving_batch_id = %(batch)s
+		  AND se.docstatus = 1 AND sei.item_code = %(item)s
+		""",
+		{"wh": warehouse, "bucket": bucket_id.strip().lower(), "batch": batch_no, "item": item_code},
 	)
+	return max(frappe.utils.flt(row[0][0]) if row and row[0][0] else 0, 0)
 
-	# Step 2: find the entry that put stock into a quarantine warehouse for this batch.
-	quarantine_entry = None
 
-	# Strategy A: any entry whose t_warehouse is a quarantine warehouse.
-	for e in all_entries:
-		t_wh = (e.t_warehouse or "").lower()
-		if "quarantine" in t_wh and e.custom_receiving_batch_id == batch_no:
-			quarantine_entry = e
-			break
-
-	# Strategy B: specific quarantine stock entry types.
-	if not quarantine_entry:
-		for e in all_entries:
-			if (
-				e.stock_entry_type in ("Receiving Quarantined", "Quarantine Transfer")
-				and e.custom_receiving_batch_id == batch_no
-			):
-				quarantine_entry = e
-				break
-
-	if not quarantine_entry:
-		frappe.throw("No quarantined entry found for bucket %s in batch %s" % (bucket_id_upper, batch_no))
-
-	entry = quarantine_entry
-	quarantine_wh = entry.t_warehouse or ""
-	original_wh = entry.s_warehouse or ""
-
-	# Step 3: available = NET stems currently in quarantine for this bucket
-	# (moved in minus already moved back out via accept/reject). This accounts
-	# for partial and repeated releases, and naturally prevents over-release
-	# without a separate double-release guard.
-	net_row = frappe.db.sql(
-		"""
-        SELECT
-            SUM(CASE WHEN sei.t_warehouse LIKE '%%Quarantin%%' THEN sei.qty ELSE 0 END)
-          - SUM(CASE WHEN sei.s_warehouse LIKE '%%Quarantin%%' THEN sei.qty ELSE 0 END) AS net
-        FROM `tabStock Entry` se
-        JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
-        WHERE se.custom_bucket_id = %s
-          AND se.custom_receiving_batch_id = %s
-          AND se.docstatus = 1
-    """,
-		(bucket_id_lower, batch_no),
-		as_dict=1,
-	)
-	available_stems = int(net_row[0].net) if (net_row and net_row[0].net is not None) else 0
-
-	if available_stems <= 0:
-		frappe.throw(
-			"Bucket %s (Batch: %s) has no stems remaining in quarantine." % (bucket_id_upper, batch_no)
-		)
-
-	# Step 4: how many stems to release.
-	stems_count = available_stems
-	if stems_to_release:
-		stems_count = int(stems_to_release)
-
-	if stems_count > available_stems:
-		frappe.throw(
-			"Only %s stems available in quarantine for bucket %s (Batch: %s)"
-			% (available_stems, bucket_id_upper, batch_no)
-		)
-
-	# Step 5: split the bucket and fully resolve it in one submit.
-	# The entered stems count applies to the chosen action; the remainder gets the
-	# opposite treatment so the whole bucket leaves quarantine:
-	#   accept N -> Material Transfer(N) back to storage + Quarantine Rejects(rest)
-	#   reject N -> Quarantine Rejects(N) removed from stock + Material Transfer(rest)
-	target_warehouse = original_wh if original_wh else ACCEPTED_STORAGE
-	# Rejected stems are moved into the company's Rejects warehouse (tracked),
-	# not written off. Resolve it dynamically, falling back to the KR default.
-	rejects_warehouse = (
+def _rejects_warehouse(company):
+	"""The company's Rejects warehouse (tracked, not written off)."""
+	return (
 		frappe.db.get_value(
 			"Warehouse",
-			{"company": entry.company, "disabled": 0, "warehouse_name": ["like", "%Reject%"]},
+			{"company": company, "disabled": 0, "warehouse_name": ["like", "%Reject%"]},
 			"name",
 		)
 		or "Rejects - KR"
 	)
 
-	if action == "accept":
-		accepted_qty = stems_count
-		rejected_qty = available_stems - stems_count
-	else:  # reject
-		rejected_qty = stems_count
-		accepted_qty = available_stems - stems_count
 
-	accepted_entry = None
-	rejected_entry = None
-
-	# Issue the rejected stems out of inventory first (frees quarantine stock),
-	# then move the accepted stems back to storage.
-	if rejected_qty > 0:
-		rejected_entry = build_movement(
-			"Quarantine Rejects", "Material Transfer", quarantine_wh, rejects_warehouse, rejected_qty, entry
-		)
-	if accepted_qty > 0:
-		accepted_entry = build_movement(
-			"Quarantine Accept", "Material Transfer", quarantine_wh, target_warehouse, accepted_qty, entry
-		)
-
-	frappe.db.commit()
-
-	stock_entries = [dd.name for dd in (accepted_entry, rejected_entry) if dd]
-
-	msg_parts = []
-	if accepted_qty > 0:
-		msg_parts.append("%s accepted -> %s" % (accepted_qty, target_warehouse))
-	if rejected_qty > 0:
-		msg_parts.append("%s rejected -> %s" % (rejected_qty, rejects_warehouse))
-	detail = "; ".join(msg_parts) if msg_parts else "no stems processed"
-
-	frappe.response["status"] = "success"
-	frappe.response["message"] = "Bucket %s (Batch: %s): %s." % (bucket_id_upper, batch_no, detail)
-	frappe.response["stock_entries"] = stock_entries
-	frappe.response["stock_entry"] = stock_entries[0] if stock_entries else None
-	frappe.response["accepted_stems"] = accepted_qty
-	frappe.response["rejected_stems"] = rejected_qty
-	frappe.response["stems_released"] = accepted_qty
-	frappe.response["remaining_in_quarantine"] = available_stems - accepted_qty - rejected_qty
-	frappe.response["target_warehouse"] = target_warehouse
-	frappe.response["rejects_warehouse"] = rejects_warehouse
+def _quarantine_rows(bucket_id, batch_no):
+	"""Stems still in quarantine for this bucket and receiving batch, one row per variety: item_code, net, the
+	quarantine warehouse, the cold store it came from and the entry that moved it in (company, cost center,
+	rate, greenhouse, harvester)."""
+	rows = frappe.db.sql(
+		"""
+		SELECT sei.item_code, sei.item_name, sei.s_warehouse, sei.t_warehouse, sei.qty, sei.cost_center,
+		       sei.basic_rate, se.stock_entry_type, se.company, se.custom_greenhouse, se.custom_harvester,
+		       se.custom_harvest_batch_no, se.creation
+		FROM `tabStock Entry` se
+		JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
+		WHERE se.custom_bucket_id = %s AND se.custom_receiving_batch_id = %s AND se.docstatus = 1
+		ORDER BY se.creation ASC, sei.idx ASC
+		""",
+		(bucket_id.strip().lower(), batch_no),
+		as_dict=1,
+	)
+	out = {}
+	for r in rows:
+		into = "quarantin" in (r.t_warehouse or "").lower()
+		out_of = "quarantin" in (r.s_warehouse or "").lower()
+		if not (into or out_of) or not r.item_code:
+			continue
+		v = out.setdefault(r.item_code, frappe._dict(item_code=r.item_code, net=0.0, entry=None))
+		if into:
+			v.net += frappe.utils.flt(r.qty)
+			v.entry = r  # the latest move in names the quarantine warehouse and where it came from
+		if out_of:
+			v.net -= frappe.utils.flt(r.qty)
+	return [v for v in out.values() if v.entry and v.net > 0]
 
 
 def _resolve_bucket_quarantine(bucket_id, batch_no, action, stems_to_release):
-	"""Fully resolve ONE bucket out of quarantine in a single submit.
-
-	Mirrors releaseFromQuarantine's per-bucket logic, but raises ValueError on a
-	bad/empty bucket and does NOT commit, so the batch endpoint can process many
-	buckets and commit once. The whole bucket always leaves quarantine:
-	    accept N -> Quarantine Accept(N) to storage + Quarantine Rejects(rest)
-	    reject N -> Quarantine Rejects(N) to rejects WH + Quarantine Accept(rest)
-	"""
-	ACCEPTED_STORAGE = "Kapkolia Receiving Storage - KR"
-	CONTINUITY_FIELDS = ["custom_greenhouse", "custom_harvester"]
-
+	"""Fully resolve ONE bucket out of quarantine, every variety in it, without committing (the batch endpoint
+	commits once). Nothing stays in quarantine: the stems named go where the action says and the rest the other
+	way --
+	    accept N            -> N to the cold store it came from, the rest to Quarantine Rejects (Rejects)
+	    reject N            -> N to Quarantine Rejects (Rejects), the rest back to the cold store
+	    receiving_reject N  -> N to Receiving Rejects (Quality B), the rest back to the cold store
+	    discard N           -> N discarded (Rejects), the rest back to the cold store
+	N (stems_to_release) counts across the bucket's varieties in the order they were quarantined; left out, it
+	is the whole bucket. Raises ValueError on a bad or empty bucket."""
+	if action not in QUARANTINE_ACTIONS:
+		raise ValueError("action must be one of: " + ", ".join(QUARANTINE_ACTIONS))
 	bucket_id_lower = bucket_id.strip().lower()
 	bucket_id_upper = bucket_id.strip().upper()
 
-	def build_movement(stock_entry_type, purpose, s_warehouse, t_warehouse, qty, entry):
-		item = {
-			"item_code": entry.item_code or "",
-			"item_name": entry.item_name or "",
-			"qty": qty,
-			"transfer_qty": qty,
-			"uom": "Stems",
-			"stock_uom": "Stems",
-			"conversion_factor": 1.0,
-			"s_warehouse": s_warehouse,
-			"cost_center": entry.cost_center or "",
-			"basic_rate": entry.basic_rate or 0,
-			"basic_amount": qty * (entry.basic_rate or 0),
-			"allow_zero_valuation_rate": 1,
-		}
-		if t_warehouse:
-			item["t_warehouse"] = t_warehouse
-
-		se_data = {
-			"doctype": "Stock Entry",
-			"stock_entry_type": stock_entry_type,
-			"purpose": purpose,
-			"custom_bucket_id": bucket_id_lower,
-			"custom_harvest_batch_no": entry.get("custom_harvest_batch_no") or "",
-			"custom_receiving_batch_id": batch_no,
-			"company": entry.company or "",
-			"posting_date": frappe.utils.nowdate(),
-			"posting_time": frappe.utils.nowtime(),
-			"set_posting_time": 1,
-			"items": [item],
-		}
-		for field in CONTINUITY_FIELDS:
-			if entry.get(field):
-				se_data[field] = entry.get(field)
-
-		se_doc = frappe.get_doc(se_data)
-		se_doc.flags.ignore_links = True
-		se_doc.insert(ignore_permissions=True)
-		se_doc.submit()
-		return se_doc
-
-	all_entries = frappe.db.sql(
-		"""
-        SELECT se.name, se.stock_entry_type,
-               sei.qty, sei.item_code, sei.item_name,
-               sei.s_warehouse, sei.t_warehouse,
-               sei.cost_center, sei.basic_rate,
-               se.company, se.custom_receiving_batch_id,
-               se.custom_greenhouse, se.custom_harvester,
-               se.creation
-        FROM `tabStock Entry` se
-        JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
-        WHERE se.custom_bucket_id = %s
-            AND se.custom_receiving_batch_id = %s
-            AND se.docstatus = 1
-        ORDER BY se.creation DESC
-    """,
-		(bucket_id_lower, batch_no),
-		as_dict=1,
-	)
-
-	quarantine_entry = None
-	for e in all_entries:
-		t_wh = (e.t_warehouse or "").lower()
-		if "quarantine" in t_wh and e.custom_receiving_batch_id == batch_no:
-			quarantine_entry = e
-			break
-	if not quarantine_entry:
-		for e in all_entries:
-			if (
-				e.stock_entry_type in ("Receiving Quarantined", "Quarantine Transfer")
-				and e.custom_receiving_batch_id == batch_no
-			):
-				quarantine_entry = e
-				break
-	if not quarantine_entry:
-		raise ValueError("No quarantined entry found for bucket %s in batch %s" % (bucket_id_upper, batch_no))
-
-	entry = quarantine_entry
-	quarantine_wh = entry.t_warehouse or ""
-	original_wh = entry.s_warehouse or ""
-
-	net_row = frappe.db.sql(
-		"""
-        SELECT
-            SUM(CASE WHEN sei.t_warehouse LIKE '%%Quarantin%%' THEN sei.qty ELSE 0 END)
-          - SUM(CASE WHEN sei.s_warehouse LIKE '%%Quarantin%%' THEN sei.qty ELSE 0 END) AS net
-        FROM `tabStock Entry` se
-        JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
-        WHERE se.custom_bucket_id = %s
-          AND se.custom_receiving_batch_id = %s
-          AND se.docstatus = 1
-    """,
-		(bucket_id_lower, batch_no),
-		as_dict=1,
-	)
-	available_stems = int(net_row[0].net) if (net_row and net_row[0].net is not None) else 0
-
-	if available_stems <= 0:
+	rows = _quarantine_rows(bucket_id, batch_no)
+	if not rows:
 		raise ValueError(
 			"Bucket %s (Batch: %s) has no stems remaining in quarantine." % (bucket_id_upper, batch_no)
 		)
-
-	stems_count = available_stems
-	if stems_to_release not in (None, ""):
-		stems_count = int(stems_to_release)
-
-	if stems_count > available_stems:
+	available = int(sum(r.net for r in rows))
+	wanted = available if stems_to_release in (None, "") else int(stems_to_release)
+	if wanted < 0 or wanted > available:
 		raise ValueError(
 			"Only %s stems available in quarantine for bucket %s (Batch: %s)"
-			% (available_stems, bucket_id_upper, batch_no)
+			% (available, bucket_id_upper, batch_no)
 		)
 
-	target_warehouse = original_wh if original_wh else ACCEPTED_STORAGE
-	rejects_warehouse = (
-		frappe.db.get_value(
-			"Warehouse",
-			{"company": entry.company, "disabled": 0, "warehouse_name": ["like", "%Reject%"]},
-			"name",
-		)
-		or "Rejects - KR"
-	)
+	rejects_warehouse = _rejects_warehouse(rows[0].entry.company or "")
 
-	if action == "accept":
-		accepted_qty = stems_count
-		rejected_qty = available_stems - stems_count
-	else:  # reject
-		rejected_qty = stems_count
-		accepted_qty = available_stems - stems_count
+	def warehouse_for(key, entry):
+		if key == "cold_store":
+			return entry.s_warehouse or "Kapkolia Receiving Storage - KR"
+		if key == "receiving_rejects":
+			return RECEIVING_REJECTS_WAREHOUSE
+		return rejects_warehouse
 
-	accepted_entry = None
-	rejected_entry = None
-	if rejected_qty > 0:
-		rejected_entry = build_movement(
-			"Quarantine Rejects", "Material Transfer", quarantine_wh, rejects_warehouse, rejected_qty, entry
+	def move(entry_type, target, qty, entry):
+		qty = int(qty)
+		se = frappe.get_doc(
+			{
+				"doctype": "Stock Entry",
+				"stock_entry_type": entry_type,
+				"purpose": "Material Transfer",
+				"custom_bucket_id": bucket_id_lower,
+				"custom_harvest_batch_no": entry.get("custom_harvest_batch_no") or "",
+				"custom_receiving_batch_id": batch_no,
+				"company": entry.company or "",
+				"posting_date": frappe.utils.nowdate(),
+				"posting_time": frappe.utils.nowtime(),
+				"set_posting_time": 1,
+				"custom_greenhouse": entry.get("custom_greenhouse") or None,
+				"custom_harvester": entry.get("custom_harvester") or None,
+				"items": [
+					{
+						"item_code": entry.item_code,
+						"item_name": entry.item_name or "",
+						"qty": qty,
+						"transfer_qty": qty,
+						"uom": "Stems",
+						"stock_uom": "Stems",
+						"conversion_factor": 1.0,
+						"s_warehouse": entry.t_warehouse,
+						"t_warehouse": target,
+						"cost_center": entry.cost_center or "",
+						"basic_rate": entry.basic_rate or 0,
+						"basic_amount": qty * (entry.basic_rate or 0),
+						"allow_zero_valuation_rate": 1,
+					}
+				],
+			}
 		)
-	if accepted_qty > 0:
-		accepted_entry = build_movement(
-			"Quarantine Accept", "Material Transfer", quarantine_wh, target_warehouse, accepted_qty, entry
-		)
+		# a missing continuity master (e.g. Harvester) never aborts the release
+		se.flags.ignore_links = True
+		se.insert(ignore_permissions=True)
+		se.submit()
+		return se.name
 
-	stock_entries = [dd.name for dd in (accepted_entry, rejected_entry) if dd]
+	chosen_type, chosen_key = QUARANTINE_ACTIONS[action]
+	rest_type, rest_key = QUARANTINE_ACTIONS["reject" if action == "accept" else "accept"]
+	stock_entries, moved, accepted, rejected = [], {}, 0, 0
+	left = wanted
+	for r in rows:
+		take = min(int(r.net), left)
+		left -= take
+		for entry_type, key, qty in (
+			(chosen_type, chosen_key, take),
+			(rest_type, rest_key, int(r.net) - take),
+		):
+			if qty <= 0:
+				continue
+			target = warehouse_for(key, r.entry)
+			stock_entries.append(move(entry_type, target, qty, r.entry))
+			moved[(entry_type, target)] = moved.get((entry_type, target), 0) + qty
+			if key == "cold_store":
+				accepted += qty
+			else:
+				rejected += qty
+
+	detail = "; ".join("%s %s -> %s" % (q, t, w) for (t, w), q in moved.items()) or "no stems processed"
 	return {
 		"bucket_id": bucket_id_upper,
-		"accepted_stems": accepted_qty,
-		"rejected_stems": rejected_qty,
+		"action": action,
+		"accepted_stems": accepted,
+		"rejected_stems": rejected,
 		"stock_entries": stock_entries,
-		"target_warehouse": target_warehouse,
+		"moved": [{"stock_entry_type": t, "warehouse": w, "stems": q} for (t, w), q in moved.items()],
+		"detail": detail,
+		"target_warehouse": warehouse_for("cold_store", rows[0].entry),
 		"rejects_warehouse": rejects_warehouse,
-		"remaining_in_quarantine": available_stems - accepted_qty - rejected_qty,
+		"remaining_in_quarantine": available - accepted - rejected,
 	}
 
 
@@ -9524,7 +9361,7 @@ def releaseBatchFromQuarantine():
 			stems_to_release = int(b.get("rejected_stems"))
 		else:
 			action = b.get("action") or "accept"
-			if action not in ("accept", "reject"):
+			if action not in QUARANTINE_ACTIONS:
 				action = "accept"
 			stems_to_release = b.get("stems_to_release")
 
@@ -11801,6 +11638,11 @@ def submitBatchQuality():
 			qty_to_move = (
 				bucket_stems if effective_action == "Rejected" else (bucket_stems - effective_rejected)
 			)
+			if qty_to_move > 0 and _stems_held_in(
+				bucket_id, receiving_doc.custom_receiving_batch_id or "", item_code, target_warehouse
+			):
+				# a repeated submit (double tap, retry): the stems are already there, never move them twice
+				qty_to_move = 0
 			if qty_to_move > 0:
 				try:
 					se_data = {
@@ -12449,6 +12291,11 @@ def _submit_batch_quality_impl():
 			qty_to_move = (
 				bucket_stems if effective_action == "Rejected" else (bucket_stems - effective_rejected)
 			)
+			if qty_to_move > 0 and _stems_held_in(
+				bucket_id, receiving_doc.custom_receiving_batch_id or "", item_code, target_warehouse
+			):
+				# a repeated submit (double tap, retry): the stems are already there, never move them twice
+				qty_to_move = 0
 			if qty_to_move > 0:
 				try:
 					se_data = {
