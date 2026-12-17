@@ -2585,6 +2585,24 @@ def _create_shelving_entry_once(last_try=True):
 								}
 								return
 
+							# What is still in the bucket: each variety at each length it was
+							# received at, less what left it since (issued, discarded, rejected)
+							from upande_packhouse import shelving_fill
+
+							fill = [
+								r
+								for r in shelving_fill.fill_rows(bucket_id, receiving_doc)
+								if r["qty"] > shelving_fill.TOLERANCE
+							]
+							if not fill:
+								frappe.response["data"] = {
+									"status": "failed",
+									"reason": "nothing_left",
+									"message": shelving_fill.nothing_left_message(bucket_id, receiving_doc),
+									"payload": {"bucket_id": bucket_id, "shelf_id": shelf_id},
+								}
+								return
+
 							# ─────────────────────────────────────────────────────
 							# ALL CHECKS PASSED → proceed with shelving
 							# ─────────────────────────────────────────────────────
@@ -2694,23 +2712,23 @@ def _create_shelving_entry_once(last_try=True):
 							from upande_packhouse import stock_movement
 
 							business_unit = data.get("business_unit") or "Roses"
-							warehouse_by_ri = {}
 							at_arrival = False
 							from upande_quality import grade_b
 
-							for ri in receiving_doc.items:
+							for fr in fill:
+								fr["stem_length"] = fr["stem_length"] or stem_length
 								arrival = stock_movement.post_arrival(
 									bucket_id=bucket_id,
-									item_code=ri.item_code,
-									qty=ri.qty,
+									item_code=fr["item_code"],
+									qty=fr["qty"],
 									# a Grade B bucket's stems are in its farm's Grade B warehouse
-									source_warehouse=grade_b.current_warehouse(bucket_id, ri.item_code)
-									or ri.t_warehouse,
+									source_warehouse=grade_b.current_warehouse(bucket_id, fr["item_code"])
+									or fr["t_warehouse"],
 									business_unit=business_unit,
 									farm=farm,
-									stem_length=stem_length,
+									stem_length=fr["stem_length"],
 								)
-								warehouse_by_ri[ri.name] = arrival["warehouse"]
+								fr["warehouse"] = arrival["warehouse"]
 								at_arrival = at_arrival or arrival.get("at_arrival", False)
 
 							# Arrived at the sales farm: allocation left this remote bucket's
@@ -2735,50 +2753,18 @@ def _create_shelving_entry_once(last_try=True):
 										frappe.get_traceback(),
 									)
 
-							# Net out any rejects recorded against this bucket since
-							# this receiving (Coldroom Rejects / Quarantine Rejects) so the
-							# shelf reflects the TRUE remaining stems, not the received qty.
-							# Scoped to >= receiving datetime so reused buckets don't carry
-							# over prior-cycle rejects.
-							rejected_remaining = (
-								frappe.db.sql(
-									"SELECT COALESCE(SUM(md.qty), 0)"
-									" FROM `tabStock Entry` m"
-									" INNER JOIN `tabStock Entry Detail` md ON md.parent = m.name"
-									" WHERE m.custom_bucket_id = %s"
-									"   AND m.stock_entry_type IN ('Coldroom Rejects', 'Quarantine Rejects')"
-									"   AND m.docstatus = 1"
-									"   AND TIMESTAMP(m.posting_date, SUBSTRING(m.posting_time, 1, 8))"
-									"       >= TIMESTAMP(%s, SUBSTRING(%s, 1, 8))",
-									(
-										bucket_id,
-										receiving_doc.posting_date,
-										str(receiving_doc.posting_time or "00:00:00"),
-									),
-								)[0][0]
-								or 0
-							)
-							rejected_remaining = int(rejected_remaining)
-
-							# Add bucket to shelf
+							# Add bucket to shelf: one row per variety and length still in it
 							total_qty = 0
 							new_items = []
-							for ri in receiving_doc.items:
-								# Subtract rejects from this item's received qty (buckets are
-								# single-variety, so this normally applies to the one row).
-								ri_qty = ri.qty or 0
-								take = min(rejected_remaining, ri_qty)
-								net_qty = ri_qty - take
-								rejected_remaining -= take
-
+							for fr in fill:
 								new_item = shelf_doc.append("items", {})
 								new_item.bucket_id = bucket_id
-								new_item.variety = ri.item_code
+								new_item.variety = fr["item_code"]
 								new_item.date_added = frappe.utils.now_datetime()
-								new_item.stem_length = stem_length
-								new_item.stem_qty = net_qty
-								new_item.greenhouse = ri.s_warehouse
-								new_item.warehouse = warehouse_by_ri.get(ri.name, ri.t_warehouse)
+								new_item.stem_length = fr["stem_length"]
+								new_item.stem_qty = fr["qty"]
+								new_item.greenhouse = fr["s_warehouse"]
+								new_item.warehouse = fr["warehouse"]
 								new_item.cut_stage = receiving_doc.custom_cut_stage
 								new_item.harvest_date = harvest_date
 								new_item.receiving_date = recv_date
@@ -2786,7 +2772,7 @@ def _create_shelving_entry_once(last_try=True):
 								new_item.harvester = receiving_doc.custom_harvester
 								new_item.graded_by = receiving_doc.custom_graded_by
 								new_item.grading_date = receiving_doc.custom_grading_date
-								total_qty += net_qty
+								total_qty += fr["qty"]
 								new_items.append(new_item)
 							qty = total_qty
 
@@ -7912,7 +7898,7 @@ def listBucketOpls():
 						"customer": o.get("customer") or "",
 						"team": o.get("team") or "",
 						"date_created": str(o.get("date_created") or ""),
-						"total_stems": int(o.get("custom_total_stems") or 0)
+						"total_stems": round(frappe.utils.flt(o.get("custom_total_stems")))
 						if o.get("custom_total_stems")
 						else 0,
 						# No status field on this schema: the document state stands in.
@@ -10496,7 +10482,7 @@ def savePackhouseQC():
 
 		final_decision = data.get("final_decision", "")
 		if final_decision in ("Accept", "Quarantine", "Reject"):
-			order_total_stems = int(opl_data.get("custom_total_stems", 0) or 0)
+			order_total_stems = round(frappe.utils.flt(opl_data.get("custom_total_stems")))
 			stems_checked = order_total_stems or stems_checked
 			if final_decision == "Accept":
 				stems_quarantined = 0
