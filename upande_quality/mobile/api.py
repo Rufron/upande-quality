@@ -6502,6 +6502,39 @@ def _with_user_names(obj, _cache=None):
 	return obj
 
 
+def _greenhouse_farm(greenhouse):
+	"""The farm a greenhouse (warehouse) belongs to, or None."""
+	if not greenhouse or not frappe.db.has_column("Warehouse", "custom_farm"):
+		return None
+	return frappe.db.get_value("Warehouse", greenhouse, "custom_farm")
+
+
+def _bucket_contents(shelf_bucket_id, receipt_rows):
+	"""[{variety, stem_length, stems}] the bucket holds: its Shelf Item rows when `shelf_bucket_id` is given (on a
+	shelf now), else `receipt_rows` (its receipt's item rows); a variety at one length once."""
+	if shelf_bucket_id:
+		rows = [
+			(r.variety, r.stem_length, r.stem_qty)
+			for r in frappe.get_all(
+				"Shelf Item",
+				filters={"bucket_id": shelf_bucket_id},
+				fields=["variety", "stem_length", "stem_qty"],
+				order_by="idx asc",
+			)
+		]
+	else:
+		rows = []
+	if not any(frappe.utils.flt(r[2]) > 0 for r in rows):
+		rows = [(r.get("item_code"), r.get("custom_stem_length"), r.get("qty")) for r in receipt_rows]
+	merged = {}
+	for variety, length, stems in rows:
+		if not variety or frappe.utils.flt(stems) <= 0:
+			continue
+		key = (variety, length or "")
+		merged[key] = merged.get(key, 0) + round(frappe.utils.flt(stems))
+	return [{"variety": v, "stem_length": ln, "stems": n} for (v, ln), n in merged.items()]
+
+
 @frappe.whitelist()
 def getTraceability():
 	# getTraceability — bucket/bunch journey for the mobile Traceability scan.
@@ -6599,16 +6632,18 @@ def getTraceability():
 			all_names = [se.get("name") for se in all_ses if se.get("name")]
 			parent_item = {}
 			parent_qty = {}
+			parent_rows = {}  # entry -> its item rows (a mixed bucket's receipt has one per variety and length)
 			if all_names:
 				sed_rows = frappe.get_all(
 					"Stock Entry Detail",
 					filters={"parent": ["in", all_names]},
-					fields=["parent", "item_code", "qty", "transfer_qty"],
+					fields=["parent", "item_code", "qty", "transfer_qty", "custom_stem_length"],
 				)
 				for rr in sed_rows:
 					p = rr.get("parent") or ""
 					if not p:
 						continue
+					parent_rows.setdefault(p, []).append(rr)
 					if p not in parent_item and rr.get("item_code"):
 						parent_item[p] = rr.get("item_code")
 					q = float(rr.get("transfer_qty") or rr.get("qty") or 0)
@@ -6616,6 +6651,13 @@ def getTraceability():
 
 			def variety_of(se):
 				return parent_item.get(se.get("name") or "", "")
+
+			def varieties_of(se):
+				return {
+					(r.get("item_code") or "").strip().lower()
+					for r in parent_rows.get(se.get("name") or "", [])
+					if r.get("item_code")
+				}
 
 			# ── Scope to the current session by variety + a tight date window ──────
 			# A bucket is reused across many sessions, and busy buckets are harvested
@@ -6643,14 +6685,35 @@ def getTraceability():
 					anchor_variety = ""  # fall back to no-variety filter below
 				anchor_variety_lc = (anchor_variety or "").strip().lower()
 				anchor_date = anchor.get("posting_date")
+				# A mixed bucket: the session is every variety of the receipt of the anchor's fill (the
+				# receipt nearest the anchor that holds its variety), not only the anchor's own variety.
+				session_varieties = varieties_of(anchor) or (
+					{anchor_variety_lc} if anchor_variety_lc else set()
+				)
+				fill_receipts = [
+					se
+					for se in all_ses
+					if se.get("stock_entry_type") in ("Receiving", "Late Receipt")
+					and abs_gap_days(anchor_date, se.get("posting_date")) <= WINDOW_DAYS
+					and (not session_varieties or session_varieties & varieties_of(se))
+				]
+				if fill_receipts:
+					anchor_at = frappe.utils.get_datetime(anchor.get("creation"))
+					nearest = min(
+						fill_receipts,
+						key=lambda se: abs(
+							(frappe.utils.get_datetime(se.get("creation")) - anchor_at).total_seconds()
+						),
+					)
+					session_varieties = session_varieties | varieties_of(nearest)
 
 				for se in all_ses:
 					if abs_gap_days(anchor_date, se.get("posting_date")) > WINDOW_DAYS:
 						continue
-					sv = (variety_of(se) or "").strip().lower()
-					# Keep when variety matches the session, or when we have no
+					sv = varieties_of(se)
+					# Keep when a variety matches the session, or when we have no
 					# session variety to match on, or the entry itself has none.
-					if anchor_variety_lc and sv and sv != anchor_variety_lc:
+					if session_varieties and sv and not (sv & session_varieties):
 						continue
 					session_ses.append(se)
 
@@ -6916,19 +6979,36 @@ def getTraceability():
 					or h.get("custom_stem_length")
 					or ""
 				)
-				greenhouse = (
+				greenhouse_full = (
 					(shelf or {}).get("greenhouse")
 					or h.get("custom_greenhouse")
 					or recv.get("custom_greenhouse")
 					or ""
-				).split(" - ")[0]
+				)
+				greenhouse = greenhouse_full.split(" - ")[0]
+				# the farm the flowers grew at: the greenhouse's own farm, never a bunch label's (labels of
+				# another farm's roll are used at times, and the harvest entry takes the label's farm)
 				farm = (
-					h.get("farm")
+					_greenhouse_farm(greenhouse_full)
 					or recv.get("farm")
+					or h.get("farm")
 					or (shelf or {}).get("shelf_farm")
 					or (bunch_info or {}).get("farm")
 					or ""
 				)
+
+				# What the bucket holds, per variety and length: its shelf rows while it is on a shelf, else
+				# its receipt. A mixed bucket lists them all in the header, not one variety with every stem.
+				contents = _bucket_contents(
+					bucket_id if on_shelf_live else None, parent_rows.get(recv.get("name") or "", [])
+				)
+				if contents:
+					variety = ", ".join(dict.fromkeys(c["variety"] for c in contents))
+					stem_length = (
+						", ".join(dict.fromkeys(c["stem_length"] for c in contents if c["stem_length"]))
+						or stem_length
+					)
+					number_of_stems = sum(c["stems"] for c in contents)
 
 				all_dates = []
 				for se in harvest_ses + grading_ses + receive_ses:
@@ -7250,6 +7330,7 @@ def getTraceability():
 						"greenhouse": greenhouse,
 						"stem_length": stem_length,
 						"number_of_stems": number_of_stems,
+						"contents": contents,
 						"stems_rejected": quarantine_rejected_qty or 0,
 						"date": latest_date,
 						"batch_no": batch_no,
