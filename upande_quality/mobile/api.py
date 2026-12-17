@@ -222,32 +222,57 @@ def clearOplAllocations():
 
 @frappe.whitelist()
 def getVarietyAndStemLengthOptions():
-	# Edit Details / Replacement pickers: every enabled rose variety (Spray and
-	# Standard Roses, sub-groups included) and every stem length. Read here rather
-	# than through /api/resource so a user without read rights on Item / Stem Length
-	# still gets the full lists.
-	groups = set()
-	for root in ("Spray Roses", "Standard Roses"):
-		if frappe.db.exists("Item Group", root):
-			lft, rgt = frappe.db.get_value("Item Group", root, ["lft", "rgt"])
-			groups.update(
-				frappe.get_all("Item Group", filters={"lft": [">=", lft], "rgt": ["<=", rgt]}, pluck="name")
-			)
-	varieties = (
-		frappe.get_all(
-			"Item",
-			filters={"item_group": ["in", list(groups)], "disabled": 0},
-			pluck="item_code",
-			order_by="item_code asc",
-		)
-		if groups
-		else []
-	)
-	lengths = frappe.get_all("Stem Length", fields=["name", "length"], order_by="length asc")
+	# Edit Details / Replacement pickers: every enabled variety of every crop (Cut
+	# Flowers: roses, Chrysanthemums, Fillers, Gypsophilla, Lepidium ..., sub-groups
+	# included; not Cut Flowers - Legacy) and every stem length. A site without Cut
+	# Flowers lists the Spray and Standard Roses trees. Read here rather than through
+	# /api/resource so a user without read rights on Item / Stem Length still gets the
+	# full lists.
 	frappe.response["data"] = {
-		"varieties": varieties,
-		"stem_lengths": [r.length or r.name for r in lengths if (r.length or r.name)],
+		"varieties": _correction_varieties(),
+		"stem_lengths": _stem_lengths(),
 	}
+
+
+#: crop roots for the correction pickers, and the old ones a site without them falls back to
+CROP_ROOTS = ("Cut Flowers",)
+ROSE_ROOTS = ("Spray Roses", "Standard Roses")
+LEGACY_GROUPS = ("Cut Flowers - Legacy",)
+
+
+def _groups_under(roots):
+	"""Every Item Group in the trees of `roots` (the roots included)."""
+	groups = set()
+	for root in roots:
+		bounds = frappe.db.get_value("Item Group", root, ["lft", "rgt"])
+		if bounds:
+			groups.update(
+				frappe.get_all(
+					"Item Group",
+					filters={"lft": [">=", bounds[0]], "rgt": ["<=", bounds[1]]},
+					pluck="name",
+				)
+			)
+	return groups
+
+
+def _correction_varieties():
+	groups = _groups_under(CROP_ROOTS) - _groups_under(LEGACY_GROUPS)
+	if not groups:
+		groups = _groups_under(ROSE_ROOTS)
+	if not groups:
+		return []
+	return frappe.get_all(
+		"Item",
+		filters={"item_group": ["in", sorted(groups)], "disabled": 0},
+		pluck="item_code",
+		order_by="item_code asc",
+	)
+
+
+def _stem_lengths():
+	lengths = frappe.get_all("Stem Length", fields=["name", "length"], order_by="length asc")
+	return [r.length or r.name for r in lengths if (r.length or r.name)]
 
 
 @frappe.whitelist()
