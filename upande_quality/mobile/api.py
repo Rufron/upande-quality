@@ -9167,6 +9167,16 @@ def _rejects_warehouse(company):
 	)
 
 
+def _stock_entry_column(fieldname, alias=None):
+	"""`fieldname` of Stock Entry for a SELECT, or NULL under its name on a site without it (the harvest batch
+	number is upande_harvest's field: Kaitet has no such column, and reading it failed every quarantine
+	release there)."""
+	column = "{0}.{1}".format(alias, fieldname) if alias else fieldname
+	if frappe.db.has_column("Stock Entry", fieldname):
+		return column
+	return "NULL AS {0}".format(fieldname)
+
+
 def _quarantine_rows(bucket_id, batch_no):
 	"""Stems still in quarantine for this bucket and receiving batch, one row per variety: item_code, net, the
 	quarantine warehouse, the cold store it came from and the entry that moved it in (company, cost center,
@@ -9175,12 +9185,12 @@ def _quarantine_rows(bucket_id, batch_no):
 		"""
 		SELECT sei.item_code, sei.item_name, sei.s_warehouse, sei.t_warehouse, sei.qty, sei.cost_center,
 		       sei.basic_rate, se.stock_entry_type, se.company, se.custom_greenhouse, se.custom_harvester,
-		       se.custom_harvest_batch_no, se.creation
+		       {harvest_batch}, se.creation
 		FROM `tabStock Entry` se
 		JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
 		WHERE se.custom_bucket_id = %s AND se.custom_receiving_batch_id = %s AND se.docstatus = 1
 		ORDER BY se.creation ASC, sei.idx ASC
-		""",
+		""".format(harvest_batch=_stock_entry_column("custom_harvest_batch_no", "se")),
 		(bucket_id.strip().lower(), batch_no),
 		as_dict=1,
 	)
@@ -14329,12 +14339,12 @@ def saveColdroomQC():
 				recv = frappe.db.sql(
 					"""
                     SELECT name, company, custom_greenhouse, custom_receiving_batch_id,
-                           custom_harvest_batch_no
+                           {harvest_batch}
                     FROM `tabStock Entry`
                     WHERE LOWER(custom_received_bucket_id) = %s
                       AND stock_entry_type IN ('Receiving','Late Receipt') AND docstatus = 1
                     ORDER BY creation DESC LIMIT 1
-                """,
+                """.format(harvest_batch=_stock_entry_column("custom_harvest_batch_no")),
 					(bl,),
 					as_dict=1,
 				)
