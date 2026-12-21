@@ -2109,6 +2109,19 @@ def _create_shelving_entry_once(last_try=True):
 				result["passed"] = False
 				result["reason"] = validation_rule[2][0]
 				result["message"] = validation_rule[2][1]
+				# what the shelf holds on the system: shown to the shelver, who can clear what is not there
+				result["shelf_items"] = [
+					{
+						"shelf_item": it.name,
+						"bucket_id": (it.bucket_id or "").upper(),
+						"variety": it.variety or "",
+						"stem_length": it.stem_length or "",
+						"stems": frappe.utils.cint(it.stem_qty),
+						"shelved_on": str(it.date_added or ""),
+					}
+					for it in shelf_doc.items
+					if (it.bucket_id or "").lower() != bucket_id.lower()
+				]
 				frappe.log_error(
 					"Shelf Capacity Validation Failed",
 					f"Shelf {shelf_id} is full (2 buckets max). Data: {data}",
@@ -2433,7 +2446,11 @@ def _create_shelving_entry_once(last_try=True):
 				"status": "failed",
 				"reason": result.get("reason"),
 				"message": result.get("message"),
-				"payload": {"shelf_id": data.get("shelf_id"), "bucket_id": data.get("bucket_id")},
+				"payload": {
+					"shelf_id": data.get("shelf_id"),
+					"bucket_id": data.get("bucket_id"),
+					"shelf_items": result.get("shelf_items") or [],
+				},
 			}
 		else:
 			bucket_id = data.get("bucket_id")
