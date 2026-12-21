@@ -9137,6 +9137,19 @@ QUARANTINE_ACTIONS = {
 RECEIVING_REJECTS_WAREHOUSE = "Kapkolia Receiving Quality B - KR"
 
 
+def _farm_quarantine_warehouse(farm, company=None):
+	"""The quarantine store of the farm the bucket is quarantined at ("Simotwo Receiving Quarantined - KR",
+	"Chepsito Quarantine - KR"): its stems stay at that farm, and accepting them puts them back in its cold store.
+	None when the farm has none."""
+	farm = (farm or "").strip()
+	if not farm:
+		return None
+	filters = {"name": ["like", farm + " %Quarantin%"], "is_group": 0, "disabled": 0}
+	if company:
+		filters["company"] = company
+	return frappe.db.get_value("Warehouse", filters, "name", order_by="name asc")
+
+
 def _stems_held_in(bucket_id, batch_no, item_code, warehouse):
 	"""Stems of this variety that this bucket's receiving batch moved into the warehouse and has not moved out."""
 	if not (bucket_id and batch_no and item_code and warehouse):
@@ -11643,7 +11656,11 @@ def submitBatchQuality():
 		# ── Stock movement (quarantine / reject only). Best-effort: never blocks. ──
 		if effective_action in ("Quarantined", "Rejected") and receiving_doc and source_warehouse:
 			target_key = "quarantined" if effective_action == "Quarantined" else "rejected"
-			target_warehouse = WAREHOUSE_CONFIG[target_key]
+			target_warehouse = (
+				_farm_quarantine_warehouse(bucket_farm, company or receiving_doc.company)
+				if target_key == "quarantined"
+				else None
+			) or WAREHOUSE_CONFIG[target_key]
 			entry_type = STOCK_ENTRY_TYPES[target_key]
 			qty_to_move = (
 				bucket_stems if effective_action == "Rejected" else (bucket_stems - effective_rejected)
