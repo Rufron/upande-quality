@@ -9137,17 +9137,26 @@ QUARANTINE_ACTIONS = {
 RECEIVING_REJECTS_WAREHOUSE = "Kapkolia Receiving Quality B - KR"
 
 
-def _farm_quarantine_warehouse(farm, company=None):
-	"""The quarantine store of the farm the bucket is quarantined at ("Simotwo Receiving Quarantined - KR",
-	"Chepsito Quarantine - KR"): its stems stay at that farm, and accepting them puts them back in its cold store.
-	None when the farm has none."""
+def _farm_cold_store(farm, company=None):
+	"""`farm`'s receiving cold store ("Kapkolia Receiving Cold Store - KR"), or None."""
+	return _farm_warehouse(farm, " Receiving Cold Store%", company)
+
+
+def _farm_warehouse(farm, pattern, company=None):
 	farm = (farm or "").strip()
 	if not farm:
 		return None
-	filters = {"name": ["like", farm + " %Quarantin%"], "is_group": 0, "disabled": 0}
+	filters = {"name": ["like", farm + pattern], "is_group": 0, "disabled": 0}
 	if company:
 		filters["company"] = company
 	return frappe.db.get_value("Warehouse", filters, "name", order_by="name asc")
+
+
+def _farm_quarantine_warehouse(farm, company=None):
+	"""The quarantine store of the farm the bucket is quarantined at ("Simotwo Receiving Quarantined - KR",
+	"Chepsito Quarantine - KR"): its stems stay at that farm, and accepting them puts them in its cold store.
+	None when the farm has none."""
+	return _farm_warehouse(farm, " %Quarantin%", company)
 
 
 def _stems_held_in(bucket_id, batch_no, item_code, warehouse):
@@ -9197,7 +9206,7 @@ def _quarantine_rows(bucket_id, batch_no):
 	rows = frappe.db.sql(
 		"""
 		SELECT sei.item_code, sei.item_name, sei.s_warehouse, sei.t_warehouse, sei.qty, sei.cost_center,
-		       sei.basic_rate, se.stock_entry_type, se.company, se.custom_greenhouse, se.custom_harvester,
+		       sei.basic_rate, se.stock_entry_type, se.company, se.custom_greenhouse, se.custom_harvester, se.farm,
 		       {harvest_batch}, se.creation
 		FROM `tabStock Entry` se
 		JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
@@ -9254,7 +9263,13 @@ def _resolve_bucket_quarantine(bucket_id, batch_no, action, stems_to_release):
 
 	def warehouse_for(key, entry):
 		if key == "cold_store":
-			return entry.s_warehouse or "Kapkolia Receiving Storage - KR"
+			# the cold store of the farm it was quarantined at; an entry with no farm recorded (before 22 Dec,
+			# when every farm used Kapkolia's quarantine store) goes back to the cold store it came from
+			return (
+				_farm_cold_store(entry.farm, entry.company)
+				or entry.s_warehouse
+				or "Kapkolia Receiving Storage - KR"
+			)
 		if key == "receiving_rejects":
 			return RECEIVING_REJECTS_WAREHOUSE
 		return rejects_warehouse
@@ -11656,8 +11671,10 @@ def submitBatchQuality():
 		# ── Stock movement (quarantine / reject only). Best-effort: never blocks. ──
 		if effective_action in ("Quarantined", "Rejected") and receiving_doc and source_warehouse:
 			target_key = "quarantined" if effective_action == "Quarantined" else "rejected"
+			# quarantined where the QC is done (the station submitting it), else at the bucket's farm
+			quarantine_farm = farm or bucket_farm
 			target_warehouse = (
-				_farm_quarantine_warehouse(bucket_farm, company or receiving_doc.company)
+				_farm_quarantine_warehouse(quarantine_farm, company or receiving_doc.company)
 				if target_key == "quarantined"
 				else None
 			) or WAREHOUSE_CONFIG[target_key]
@@ -11717,6 +11734,9 @@ def submitBatchQuality():
 					for field in continuity_fields:
 						if receiving_doc.get(field):
 							se_data[field] = receiving_doc.get(field)
+					if target_key == "quarantined" and quarantine_farm:
+						# the farm it is quarantined at: accepting it puts it in that farm's cold store
+						se_data["farm"] = quarantine_farm
 					se_doc = frappe.get_doc(se_data)
 					# Skip link checks so a missing continuity master (e.g. Harvester)
 					# never aborts the quarantine/reject stock move; mirrors the QR/CAR inserts.

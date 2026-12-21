@@ -25,3 +25,9 @@ class IntegrationTestFarmQuarantineWarehouse(IntegrationTestCase):
 	def test_no_farm_no_store(self):
 		self.assertIsNone(api._farm_quarantine_warehouse(""))
 		self.assertIsNone(api._farm_quarantine_warehouse("Nowhere"))
+
+	def test_a_farm_cold_store(self):
+		self.assertEqual(
+			api._farm_cold_store("Kapkolia", "Karen Roses"), "Kapkolia Receiving Cold Store - KR"
+		)
+		self.assertIsNone(api._farm_cold_store(""))
