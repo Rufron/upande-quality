@@ -796,19 +796,14 @@ def createDiscardEntry():
 	# ---------------------------------------------------------
 	def is_bucket_discarded(bucket_id, receiving_doc):
 		"""Bucket IDs are reused, so only count discards made after its latest receiving."""
-		discard_entries = frappe.get_all(
-			"Stock Entry",
-			filters={
-				"stock_entry_type": "Discard",
-				"custom_bucket_id": bucket_id,
-				"docstatus": 1,
-				"creation": [">", receiving_doc.creation],
-			},
-			fields=["name"],
-			limit=1,
+		return bool(
+			frappe.db.sql(
+				"""SELECT name FROM `tabStock Entry`
+				WHERE stock_entry_type = 'Discard' AND custom_bucket_id = %s AND docstatus = 1 AND creation > %s
+				LIMIT 1""",
+				(bucket_id, receiving_doc.creation),
+			)
 		)
-
-		return len(discard_entries) > 0
 
 	# ---------------------------------------------------------
 	# CHECK IF BUCKET IS ALLOCATED TO AN OPL CREATED TODAY
@@ -1070,6 +1065,13 @@ def createDiscardEntry():
 				"payload": {},
 			}
 		else:
+			# One discard of a bucket at a time: a double tap sent two scans that both passed the already-
+			# discarded check and discarded it twice (563 extra Discard entries, 1-21 Dec), and the stems they
+			# took from the store were other buckets' -- whose own discards then failed on negative stock
+			# (77908D, 19 Dec). The second scan waits here and then finds the first one's discard.
+			# Nothing is written yet: a fresh transaction, so what it reads after the wait is read then.
+			frappe.db.commit()
+			frappe.db.sql("SELECT name FROM `tabBucket QR Code` WHERE name = %s FOR UPDATE", bucket_id)
 			result = {}
 			bypass = False
 			done = False
@@ -1309,6 +1311,23 @@ def createReceivingStockEntry():
 			frappe.response["variety"] = variety
 			return
 
+		if bucket_qr_doc.status != "In Use":
+			freed = _harvest_freed_unreceived(bucket_id)
+			if freed and freed["days"] <= FREED_HARVEST_DAYS:
+				# harvested, then freed overnight before it was received: receive that harvest
+				bucket_qr_doc.status = "In Use"
+				bucket_qr_doc.last_stock_entry = freed["latest"]
+				bucket_qr_doc.current_journey_start = freed["start"]
+			elif freed:
+				frappe.response["http_status_code"] = 404
+				frappe.response["message"] = _(
+					"Bucket {0} was last harvested on {1} ({2}, {3}) and never received. Harvest it again."
+				).format(
+					bucket_id, freed["date"], freed["variety"], freed["greenhouse"] or freed["farm"] or ""
+				)
+				frappe.response["status"] = "not_harvested"
+				blank_geo()
+				return
 		if bucket_qr_doc.status != "In Use":
 			last_se = bucket_qr_doc.last_stock_entry
 			if not last_se:
@@ -1805,6 +1824,48 @@ def _latest_fill_is(bucket_id, latest, items, expect):
 	)
 
 
+#: A harvest this many days old or younger, freed overnight before it was received, is still received.
+FREED_HARVEST_DAYS = 2
+
+
+def _harvest_freed_unreceived(bucket_id):
+	"""The bucket's harvest scans since its last receipt, when there are any: upande_production's nightly
+	release_stale_buckets sets a bucket harvested on an earlier day and not yet received back to Available, so
+	receiving found nothing to receive. {"start", "latest", "days", "date", "variety", "greenhouse", "farm"} or
+	None."""
+	last_receipt = frappe.db.sql(
+		"""SELECT MAX(creation) FROM `tabStock Entry` WHERE docstatus = 1 AND custom_bucket_id = %s
+		AND stock_entry_type IN ('Receiving', 'Late Receipt')""",
+		bucket_id,
+	)[0][0]
+	harvests = frappe.db.sql(
+		"""SELECT name, posting_date, farm, custom_greenhouse, custom_receiving_entry FROM `tabStock Entry`
+		WHERE docstatus = 1 AND custom_bucket_id = %(b)s AND stock_entry_type = 'Harvesting'
+		  AND (%(r)s IS NULL OR creation > %(r)s)
+		ORDER BY creation""",
+		{"b": bucket_id, "r": last_receipt},
+		as_dict=True,
+	)
+	if not harvests or harvests[-1].custom_receiving_entry:
+		return None
+	latest = harvests[-1]
+	# one harvest session: the latest day's scans (a spray bucket graded in the field has several), never an older
+	# harvest of the bucket left unreceived -- merging those is the 2026-09-09 "e36be6" over-receipt
+	session = [h for h in harvests if h.posting_date == latest.posting_date and not h.custom_receiving_entry]
+	varieties = frappe.get_all(
+		"Stock Entry Detail", filters={"parent": latest.name}, pluck="item_code", distinct=True
+	)
+	return {
+		"start": session[0].name,
+		"latest": latest.name,
+		"days": frappe.utils.date_diff(frappe.utils.nowdate(), latest.posting_date),
+		"date": frappe.utils.formatdate(latest.posting_date),
+		"variety": ", ".join(sorted(v for v in varieties if v)),
+		"greenhouse": latest.custom_greenhouse,
+		"farm": latest.farm,
+	}
+
+
 def _harvested_since(bucket_id, receiving):
 	"""True when the bucket was harvested again after `receiving`: that receiving is the previous fill's (ids are
 	reused), not what the bucket holds now."""
@@ -2109,6 +2170,19 @@ def _create_shelving_entry_once(last_try=True):
 				result["passed"] = False
 				result["reason"] = validation_rule[2][0]
 				result["message"] = validation_rule[2][1]
+				# what the shelf holds on the system: shown to the shelver, who can clear what is not there
+				result["shelf_items"] = [
+					{
+						"shelf_item": it.name,
+						"bucket_id": (it.bucket_id or "").upper(),
+						"variety": it.variety or "",
+						"stem_length": it.stem_length or "",
+						"stems": frappe.utils.cint(it.stem_qty),
+						"shelved_on": str(it.date_added or ""),
+					}
+					for it in shelf_doc.items
+					if (it.bucket_id or "").lower() != bucket_id.lower()
+				]
 				frappe.log_error(
 					"Shelf Capacity Validation Failed",
 					f"Shelf {shelf_id} is full (2 buckets max). Data: {data}",
@@ -2433,7 +2507,11 @@ def _create_shelving_entry_once(last_try=True):
 				"status": "failed",
 				"reason": result.get("reason"),
 				"message": result.get("message"),
-				"payload": {"shelf_id": data.get("shelf_id"), "bucket_id": data.get("bucket_id")},
+				"payload": {
+					"shelf_id": data.get("shelf_id"),
+					"bucket_id": data.get("bucket_id"),
+					"shelf_items": result.get("shelf_items") or [],
+				},
 			}
 		else:
 			bucket_id = data.get("bucket_id")
@@ -2746,8 +2824,10 @@ def _create_shelving_entry_once(last_try=True):
 									bucket_id=bucket_id,
 									item_code=fr["item_code"],
 									qty=fr["qty"],
-									# a Grade B bucket's stems are in its farm's Grade B warehouse
+									# a Grade B bucket's stems are in its farm's Grade B warehouse, an accepted one's in
+									# the cold store it was accepted into
 									source_warehouse=grade_b.current_warehouse(bucket_id, fr["item_code"])
+									or _accepted_into(bucket_id, fr["item_code"], receiving_doc.creation)
 									or fr["t_warehouse"],
 									business_unit=business_unit,
 									farm=farm,
@@ -9137,6 +9217,42 @@ QUARANTINE_ACTIONS = {
 RECEIVING_REJECTS_WAREHOUSE = "Kapkolia Receiving Quality B - KR"
 
 
+def _accepted_into(bucket_id, item_code, since):
+	"""The cold store this fill's `item_code` stems were last accepted into out of quarantine (since its receipt
+	at `since`), or None: a bucket quarantined at another farm than the one that received it is there now."""
+	rows = frappe.db.sql(
+		"""SELECT sed.t_warehouse FROM `tabStock Entry` se
+		JOIN `tabStock Entry Detail` sed ON sed.parent = se.name
+		WHERE se.docstatus = 1 AND se.stock_entry_type = 'Quarantine Accept'
+		  AND se.custom_bucket_id = %(b)s AND sed.item_code = %(item)s AND se.creation > %(since)s
+		ORDER BY se.creation DESC LIMIT 1""",
+		{"b": (bucket_id or "").strip().lower(), "item": item_code, "since": since},
+	)
+	return rows[0][0] if rows else None
+
+
+def _farm_cold_store(farm, company=None):
+	"""`farm`'s receiving cold store ("Kapkolia Receiving Cold Store - KR"), or None."""
+	return _farm_warehouse(farm, " Receiving Cold Store%", company)
+
+
+def _farm_warehouse(farm, pattern, company=None):
+	farm = (farm or "").strip()
+	if not farm:
+		return None
+	filters = {"name": ["like", farm + pattern], "is_group": 0, "disabled": 0}
+	if company:
+		filters["company"] = company
+	return frappe.db.get_value("Warehouse", filters, "name", order_by="name asc")
+
+
+def _farm_quarantine_warehouse(farm, company=None):
+	"""The quarantine store of the farm the bucket is quarantined at ("Simotwo Receiving Quarantined - KR",
+	"Chepsito Quarantine - KR"): its stems stay at that farm, and accepting them puts them in its cold store.
+	None when the farm has none."""
+	return _farm_warehouse(farm, " %Quarantin%", company)
+
+
 def _stems_held_in(bucket_id, batch_no, item_code, warehouse):
 	"""Stems of this variety that this bucket's receiving batch moved into the warehouse and has not moved out."""
 	if not (bucket_id and batch_no and item_code and warehouse):
@@ -9184,7 +9300,7 @@ def _quarantine_rows(bucket_id, batch_no):
 	rows = frappe.db.sql(
 		"""
 		SELECT sei.item_code, sei.item_name, sei.s_warehouse, sei.t_warehouse, sei.qty, sei.cost_center,
-		       sei.basic_rate, se.stock_entry_type, se.company, se.custom_greenhouse, se.custom_harvester,
+		       sei.basic_rate, se.stock_entry_type, se.company, se.custom_greenhouse, se.custom_harvester, se.farm,
 		       {harvest_batch}, se.creation
 		FROM `tabStock Entry` se
 		JOIN `tabStock Entry Detail` sei ON sei.parent = se.name
@@ -9241,7 +9357,13 @@ def _resolve_bucket_quarantine(bucket_id, batch_no, action, stems_to_release):
 
 	def warehouse_for(key, entry):
 		if key == "cold_store":
-			return entry.s_warehouse or "Kapkolia Receiving Storage - KR"
+			# the cold store of the farm it was quarantined at; an entry with no farm recorded (before 22 Dec,
+			# when every farm used Kapkolia's quarantine store) goes back to the cold store it came from
+			return (
+				_farm_cold_store(entry.farm, entry.company)
+				or entry.s_warehouse
+				or "Kapkolia Receiving Storage - KR"
+			)
 		if key == "receiving_rejects":
 			return RECEIVING_REJECTS_WAREHOUSE
 		return rejects_warehouse
@@ -11643,7 +11765,13 @@ def submitBatchQuality():
 		# ── Stock movement (quarantine / reject only). Best-effort: never blocks. ──
 		if effective_action in ("Quarantined", "Rejected") and receiving_doc and source_warehouse:
 			target_key = "quarantined" if effective_action == "Quarantined" else "rejected"
-			target_warehouse = WAREHOUSE_CONFIG[target_key]
+			# quarantined where the QC is done (the station submitting it), else at the bucket's farm
+			quarantine_farm = farm or bucket_farm
+			target_warehouse = (
+				_farm_quarantine_warehouse(quarantine_farm, company or receiving_doc.company)
+				if target_key == "quarantined"
+				else None
+			) or WAREHOUSE_CONFIG[target_key]
 			entry_type = STOCK_ENTRY_TYPES[target_key]
 			qty_to_move = (
 				bucket_stems if effective_action == "Rejected" else (bucket_stems - effective_rejected)
@@ -11700,6 +11828,9 @@ def submitBatchQuality():
 					for field in continuity_fields:
 						if receiving_doc.get(field):
 							se_data[field] = receiving_doc.get(field)
+					if target_key == "quarantined" and quarantine_farm:
+						# the farm it is quarantined at: accepting it puts it in that farm's cold store
+						se_data["farm"] = quarantine_farm
 					se_doc = frappe.get_doc(se_data)
 					# Skip link checks so a missing continuity master (e.g. Harvester)
 					# never aborts the quarantine/reject stock move; mirrors the QR/CAR inserts.

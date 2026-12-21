@@ -140,3 +140,28 @@ class TestShelfBuckets(unittest.TestCase):
 			],
 		)
 		self.assertTrue(out["P3"].allocated)
+
+
+class TestShelfLineOutlivingItsStems(unittest.TestCase):
+	"""A bucket still listed on a shelf after its stems were issued is not stock to discard or move to Grade B."""
+
+	def _run(self, left):
+		rows = [_shelf("ofvgwm", "2026-11-01", variety="Ariya")]
+		rows[0].stem_qty = 100
+		with patch.object(discard, "_fill_left", return_value=left):
+			return TestShelfBuckets._run(self, rows, [])["OFVGWM"]
+
+	def test_nothing_left_is_not_discardable(self):
+		b = self._run({("OFVGWM", "Ariya"): 0.0})
+		self.assertFalse(b.discardable)
+		self.assertEqual(b.stem_qty, 0.0)
+
+	def test_part_left_is_listed_at_what_is_left(self):
+		b = self._run({("OFVGWM", "Ariya"): 40.0})
+		self.assertTrue(b.discardable)
+		self.assertEqual(b.stem_qty, 40.0)
+
+	def test_nothing_gone_keeps_the_shelf_line(self):
+		b = self._run({})
+		self.assertTrue(b.discardable)
+		self.assertEqual(b.stem_qty, 100)

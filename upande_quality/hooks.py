@@ -227,6 +227,11 @@ doc_events = {
 	},
 	# a bucket's Grade B stems leave the Grade B warehouse with it
 	"Shelf Item": {"on_trash": "upande_quality.grade_b.on_shelf_item_trash"},
+	# only empty buckets are dispatched back to the farms, and they are free to harvest into again
+	"Bucket Return": {
+		"validate": "upande_quality.bucket_return.validate",
+		"after_insert": "upande_quality.bucket_return.after_insert",
+	},
 }
 
 # Scheduled Tasks

@@ -43,7 +43,7 @@ class TestQuarantineRows(UnitTestCase):
 
 
 class TestResolveBucketQuarantine(UnitTestCase):
-	def _resolve(self, action, stems=None):
+	def _resolve(self, action, stems=None, farm=None):
 		rows = [
 			frappe._dict(
 				item_code="Fuchsiana",
@@ -54,6 +54,8 @@ class TestResolveBucketQuarantine(UnitTestCase):
 				item_code="Amina", net=80, entry=_row("Amina", 80, "Simotwo Receiving Cold Store - KR", Q)
 			),
 		]
+		for r in rows:
+			r.entry.farm = farm
 		made = []
 
 		real_get_doc = frappe.get_doc
@@ -71,6 +73,9 @@ class TestResolveBucketQuarantine(UnitTestCase):
 			patch.object(api, "_quarantine_rows", return_value=rows),
 			patch.object(api, "_rejects_warehouse", return_value="Rejects - KR"),
 			patch.object(api.frappe, "get_doc", side_effect=get_doc),
+			patch.object(
+				api, "_farm_cold_store", side_effect=lambda f, c=None: f and f + " Receiving Cold Store - KR"
+			),
 		):
 			res = api._resolve_bucket_quarantine("dy73yp", "B1", action, stems)
 		moves = [
@@ -94,6 +99,11 @@ class TestResolveBucketQuarantine(UnitTestCase):
 			],
 		)
 		self.assertEqual(res["remaining_in_quarantine"], 0)
+
+	def test_accept_goes_to_the_farm_it_was_quarantined_at(self):
+		# harvested at Simotwo, quarantined at Kapkolia: accepted into Kapkolia's cold store
+		_res, moves = self._resolve("accept", farm="Kapkolia")
+		self.assertEqual({m[2] for m in moves}, {"Kapkolia Receiving Cold Store - KR"})
 
 	def test_accept_part_rejects_the_rest(self):
 		res, moves = self._resolve("accept", 150)

@@ -136,3 +136,58 @@ class TestGradeBLeavesWithItsBucket(unittest.TestCase):
 		out, _, mark = self._close(on_shelf=100, new_cycle=True)
 		self.assertEqual(out["stems"], 100)
 		mark.assert_called_once()
+
+
+class TestGradeBMoveNeedsStemsInTheBucket(unittest.TestCase):
+	"""21 Dec: OFVGWM (Ariya 100) was issued on 9 Dec but stayed listed on its shelf; on 18 Dec the midnight request
+	moved 100 Ariya to Grade B, out of other buckets' stock in the cold store it was received into."""
+
+	def _move(self, left, stem_qty=100):
+		from types import SimpleNamespace
+
+		import frappe
+
+		recv = SimpleNamespace(
+			creation="2026-12-08 15:00:00",
+			items=[frappe._dict(item_code="Ariya", t_warehouse="Simotwo Receiving Cold Store - KR", qty=100)],
+			get=lambda f: None,
+		)
+		row = frappe._dict(name="r1", bucket_id="OFVGWM", variety="Ariya", stem_qty=stem_qty)
+		seen = {}
+
+		class Stop(Exception):
+			pass
+
+		def new_doc(_dt):
+			doc = mock.MagicMock()
+			doc.append.side_effect = lambda *_a, **_k: seen.setdefault("line", mock.MagicMock())
+			doc.insert.side_effect = Stop
+			return doc
+
+		with (
+			mock.patch.object(grade_b, "_in_grade_b", return_value=False),
+			mock.patch.object(grade_b, "_latest_receiving", return_value=recv),
+			mock.patch.object(grade_b, "_already_discarded", return_value=False),
+			mock.patch.object(grade_b, "_fill_left", return_value=left),
+			mock.patch.object(grade_b, "grade_b_warehouse", return_value="Kapkolia Grade B - KR"),
+			mock.patch.object(grade_b, "_bucket_stock", return_value=(None, 0.0)),
+			mock.patch.object(grade_b.frappe.db, "get_value", return_value=5000),
+			mock.patch.object(grade_b.frappe, "new_doc", side_effect=new_doc),
+		):
+			try:
+				return grade_b._move_bucket(row, "Karen Roses", "Kapkolia"), seen.get("line")
+			except Stop:
+				return None, seen.get("line")
+
+	def test_issued_bucket_is_not_moved(self):
+		why, line = self._move(left=0.0)
+		self.assertIn("nothing of it left", why)
+		self.assertIsNone(line)
+
+	def test_only_what_is_left_moves(self):
+		_why, line = self._move(left=30.0)
+		self.assertEqual(line.qty, 30)
+
+	def test_a_bucket_nothing_left_yet_moves_as_before(self):
+		_why, line = self._move(left=None)
+		self.assertEqual(line.qty, 100)

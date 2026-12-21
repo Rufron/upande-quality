@@ -64,6 +64,7 @@
   "progressive_issuing_from_boxes",
   "column_break_ip",
   "allow_issue_out_of_sequence",
+  "issuing_show_waiting_buckets",
   "allow_pack_out_of_sequence",
   "enable_issue_offline",
   "scheduling_section",
@@ -204,6 +205,12 @@
    "fieldname": "allow_issue_out_of_sequence",
    "fieldtype": "Check",
    "label": "Allow Issuing Out of Schedule Order"
+  },
+  {
+   "default": "0",
+   "fieldname": "issuing_show_waiting_buckets",
+   "fieldtype": "Check",
+   "label": "Show Buckets Waiting for Transfer on Issuing"
   },
   {
    "default": "0",
@@ -608,7 +615,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-17 02:30:00.000000",
+ "modified": "2026-12-21 20:37:16.916863",
  "modified_by": "Administrator",
  "module": "Upande Quality",
  "name": "Production Settings",

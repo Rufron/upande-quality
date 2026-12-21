@@ -14,7 +14,7 @@ released (release_past_due): the bucket comes off the order's pick list, with a 
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, date_diff, getdate, now_datetime, nowdate
+from frappe.utils import add_days, date_diff, flt, getdate, now_datetime, nowdate
 
 from upande_quality.grade_b import grade_b_days
 from upande_quality.upande_quality.doctype.production_settings.production_settings import (
@@ -96,10 +96,44 @@ def shelf_buckets(farms=None):
 				key
 			].went_stale = True  # its allocation was released in the last day (the nightly stale release)
 
+	_cap_to_fill(out)
 	for b in out.values():
-		# a bucket that went stale tonight goes back to allocation first, never straight to a discard request
-		b.discardable = not b.allocated and not b.get("went_stale") and b.age_days > b.discard_after
+		# a bucket that went stale tonight goes back to allocation first, never straight to a discard request; a
+		# shelf line whose stems were all issued or discarded is not stock to discard
+		b.discardable = (
+			not b.allocated
+			and not b.get("went_stale")
+			and not b.get("nothing_left")
+			and b.age_days > b.discard_after
+		)
 	return out
+
+
+def _fill_left(bucket_ids):
+	"""upande_packhouse.shelving_fill.fill_left, or None on an upande_packhouse without it."""
+	try:
+		from upande_packhouse.shelving_fill import fill_left
+	except ImportError:
+		return None
+	return fill_left(bucket_ids)
+
+
+def _cap_to_fill(out):
+	"""Each bucket's stems at most what is still in it (received less issued, discarded, rejected: the rule
+	allocation and shelving use); `nothing_left` when none are. A shelf line can outlive its stems."""
+	if not out:
+		return
+	found = _fill_left([b.bucket_id for b in out.values()])
+	if found is None:
+		return
+	left = {(str(k).upper(), v): q for (k, v), q in found.items()}
+	for key, b in out.items():
+		q = left.get((key, b.variety))
+		if q is None:
+			continue
+		if q <= 0.001:
+			b.nothing_left = True
+		b.stem_qty = min(flt(b.stem_qty), q)
 
 
 def released_since(since):
