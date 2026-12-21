@@ -160,6 +160,17 @@ def _bucket_stock(bucket_id, item_code, since):
 	return max(held, key=lambda x: x[1]) if held else (None, 0.0)
 
 
+def _fill_left(bucket_id, item_code):
+	"""Stems of `item_code` still in the bucket's current fill (received less issued, discarded, rejected), or None
+	when nothing has left it (upande_packhouse.shelving_fill: the rule allocation and shelving use)."""
+	try:
+		from upande_packhouse.shelving_fill import fill_left
+	except ImportError:
+		return None
+	left = {(str(b).upper(), v): q for (b, v), q in fill_left([bucket_id]).items()}
+	return left.get((str(bucket_id).upper(), item_code))
+
+
 def _move_bucket(row, company, farm):
 	bucket_id = row.bucket_id
 	variety = row.get("variety")
@@ -172,6 +183,11 @@ def _move_bucket(row, company, farm):
 		return "already discarded"
 	# the row's own variety: a mixed bucket is received as one line per variety
 	item = next((i for i in receiving.items if variety and i.item_code == variety), receiving.items[0])
+	# a bucket still listed on a shelf after its stems were issued has nothing to move: moving "its" stems would
+	# take another bucket's from the cold store
+	left = _fill_left(bucket_id, item.item_code)
+	if left is not None and left <= 0.001:
+		return "nothing of it left: its stems were issued or discarded"
 	target = grade_b_warehouse(farm, company)
 	source, held = _bucket_stock(bucket_id, item.item_code, receiving.creation)
 	if not source:
@@ -182,6 +198,8 @@ def _move_bucket(row, company, farm):
 		frappe.db.get_value("Bin", {"item_code": item.item_code, "warehouse": source}, "actual_qty")
 	)
 	qty = min(flt(row.get("stem_qty")) or flt(item.qty), held, on_hand)
+	if left is not None:
+		qty = min(qty, left)
 	if qty <= 0:
 		return f"no stock of {item.item_code} in {source}"
 
