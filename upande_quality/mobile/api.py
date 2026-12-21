@@ -796,19 +796,14 @@ def createDiscardEntry():
 	# ---------------------------------------------------------
 	def is_bucket_discarded(bucket_id, receiving_doc):
 		"""Bucket IDs are reused, so only count discards made after its latest receiving."""
-		discard_entries = frappe.get_all(
-			"Stock Entry",
-			filters={
-				"stock_entry_type": "Discard",
-				"custom_bucket_id": bucket_id,
-				"docstatus": 1,
-				"creation": [">", receiving_doc.creation],
-			},
-			fields=["name"],
-			limit=1,
+		return bool(
+			frappe.db.sql(
+				"""SELECT name FROM `tabStock Entry`
+				WHERE stock_entry_type = 'Discard' AND custom_bucket_id = %s AND docstatus = 1 AND creation > %s
+				LIMIT 1""",
+				(bucket_id, receiving_doc.creation),
+			)
 		)
-
-		return len(discard_entries) > 0
 
 	# ---------------------------------------------------------
 	# CHECK IF BUCKET IS ALLOCATED TO AN OPL CREATED TODAY
@@ -1070,6 +1065,13 @@ def createDiscardEntry():
 				"payload": {},
 			}
 		else:
+			# One discard of a bucket at a time: a double tap sent two scans that both passed the already-
+			# discarded check and discarded it twice (563 extra Discard entries, 1-21 Dec), and the stems they
+			# took from the store were other buckets' -- whose own discards then failed on negative stock
+			# (77908D, 19 Dec). The second scan waits here and then finds the first one's discard.
+			# Nothing is written yet: a fresh transaction, so what it reads after the wait is read then.
+			frappe.db.commit()
+			frappe.db.sql("SELECT name FROM `tabBucket QR Code` WHERE name = %s FOR UPDATE", bucket_id)
 			result = {}
 			bypass = False
 			done = False
@@ -1309,6 +1311,23 @@ def createReceivingStockEntry():
 			frappe.response["variety"] = variety
 			return
 
+		if bucket_qr_doc.status != "In Use":
+			freed = _harvest_freed_unreceived(bucket_id)
+			if freed and freed["days"] <= FREED_HARVEST_DAYS:
+				# harvested, then freed overnight before it was received: receive that harvest
+				bucket_qr_doc.status = "In Use"
+				bucket_qr_doc.last_stock_entry = freed["latest"]
+				bucket_qr_doc.current_journey_start = freed["start"]
+			elif freed:
+				frappe.response["http_status_code"] = 404
+				frappe.response["message"] = _(
+					"Bucket {0} was last harvested on {1} ({2}, {3}) and never received. Harvest it again."
+				).format(
+					bucket_id, freed["date"], freed["variety"], freed["greenhouse"] or freed["farm"] or ""
+				)
+				frappe.response["status"] = "not_harvested"
+				blank_geo()
+				return
 		if bucket_qr_doc.status != "In Use":
 			last_se = bucket_qr_doc.last_stock_entry
 			if not last_se:
@@ -1803,6 +1822,45 @@ def _latest_fill_is(bucket_id, latest, items, expect):
 			"creation": [">", latest.creation],
 		},
 	)
+
+
+#: A harvest this many days old or younger, freed overnight before it was received, is still received.
+FREED_HARVEST_DAYS = 2
+
+
+def _harvest_freed_unreceived(bucket_id):
+	"""The bucket's harvest scans since its last receipt, when there are any: upande_production's nightly
+	release_stale_buckets sets a bucket harvested on an earlier day and not yet received back to Available, so
+	receiving found nothing to receive. {"start", "latest", "days", "date", "variety", "greenhouse", "farm"} or
+	None."""
+	last_receipt = frappe.db.sql(
+		"""SELECT MAX(creation) FROM `tabStock Entry` WHERE docstatus = 1 AND custom_bucket_id = %s
+		AND stock_entry_type IN ('Receiving', 'Late Receipt')""",
+		bucket_id,
+	)[0][0]
+	harvests = frappe.db.sql(
+		"""SELECT name, posting_date, farm, custom_greenhouse, custom_receiving_entry FROM `tabStock Entry`
+		WHERE docstatus = 1 AND custom_bucket_id = %(b)s AND stock_entry_type = 'Harvesting'
+		  AND (%(r)s IS NULL OR creation > %(r)s)
+		ORDER BY creation""",
+		{"b": bucket_id, "r": last_receipt},
+		as_dict=True,
+	)
+	if not harvests or harvests[-1].custom_receiving_entry:
+		return None
+	latest = harvests[-1]
+	varieties = frappe.get_all(
+		"Stock Entry Detail", filters={"parent": latest.name}, pluck="item_code", distinct=True
+	)
+	return {
+		"start": harvests[0].name,
+		"latest": latest.name,
+		"days": frappe.utils.date_diff(frappe.utils.nowdate(), latest.posting_date),
+		"date": frappe.utils.formatdate(latest.posting_date),
+		"variety": ", ".join(sorted(v for v in varieties if v)),
+		"greenhouse": latest.custom_greenhouse,
+		"farm": latest.farm,
+	}
 
 
 def _harvested_since(bucket_id, receiving):
