@@ -1,5 +1,7 @@
+from unittest.mock import patch
+
 import frappe
-from frappe.tests import IntegrationTestCase
+from frappe.tests import IntegrationTestCase, UnitTestCase
 
 from upande_quality.mobile import api
 
@@ -31,3 +33,19 @@ class IntegrationTestFarmQuarantineWarehouse(IntegrationTestCase):
 			api._farm_cold_store("Kapkolia", "Karen Roses"), "Kapkolia Receiving Cold Store - KR"
 		)
 		self.assertIsNone(api._farm_cold_store(""))
+
+
+class UnitTestShelvingAfterQuarantine(UnitTestCase):
+	"""A bucket received at Simotwo and accepted out of quarantine at Kapkolia is shelved from Kapkolia's cold
+	store, where the accept put its stems, not from the Simotwo cold store it was received into."""
+
+	def test_shelving_starts_from_where_it_was_accepted(self):
+		with patch.object(api.frappe.db, "sql", return_value=[("Kapkolia Receiving Cold Store - KR",)]):
+			self.assertEqual(
+				api._accepted_into("32838F", "Azore", "2026-12-21 11:15"),
+				"Kapkolia Receiving Cold Store - KR",
+			)
+
+	def test_never_quarantined(self):
+		with patch.object(api.frappe.db, "sql", return_value=[]):
+			self.assertIsNone(api._accepted_into("32838F", "Azore", "2026-12-21 11:15"))

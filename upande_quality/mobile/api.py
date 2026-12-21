@@ -2746,8 +2746,10 @@ def _create_shelving_entry_once(last_try=True):
 									bucket_id=bucket_id,
 									item_code=fr["item_code"],
 									qty=fr["qty"],
-									# a Grade B bucket's stems are in its farm's Grade B warehouse
+									# a Grade B bucket's stems are in its farm's Grade B warehouse, an accepted one's in
+									# the cold store it was accepted into
 									source_warehouse=grade_b.current_warehouse(bucket_id, fr["item_code"])
+									or _accepted_into(bucket_id, fr["item_code"], receiving_doc.creation)
 									or fr["t_warehouse"],
 									business_unit=business_unit,
 									farm=farm,
@@ -9135,6 +9137,20 @@ QUARANTINE_ACTIONS = {
 	"discard": ("Discard", "rejects"),
 }
 RECEIVING_REJECTS_WAREHOUSE = "Kapkolia Receiving Quality B - KR"
+
+
+def _accepted_into(bucket_id, item_code, since):
+	"""The cold store this fill's `item_code` stems were last accepted into out of quarantine (since its receipt
+	at `since`), or None: a bucket quarantined at another farm than the one that received it is there now."""
+	rows = frappe.db.sql(
+		"""SELECT sed.t_warehouse FROM `tabStock Entry` se
+		JOIN `tabStock Entry Detail` sed ON sed.parent = se.name
+		WHERE se.docstatus = 1 AND se.stock_entry_type = 'Quarantine Accept'
+		  AND se.custom_bucket_id = %(b)s AND sed.item_code = %(item)s AND se.creation > %(since)s
+		ORDER BY se.creation DESC LIMIT 1""",
+		{"b": (bucket_id or "").strip().lower(), "item": item_code, "since": since},
+	)
+	return rows[0][0] if rows else None
 
 
 def _farm_cold_store(farm, company=None):
