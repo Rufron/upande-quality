@@ -109,16 +109,24 @@ def shelf_buckets(farms=None):
 	return out
 
 
-def _cap_to_fill(out):
-	"""Each bucket's stems at most what is still in it (received less issued, discarded, rejected: the rule
-	allocation and shelving use); `nothing_left` when none are. A shelf line can outlive its stems."""
+def _fill_left(bucket_ids):
+	"""upande_packhouse.shelving_fill.fill_left, or None on an upande_packhouse without it."""
 	try:
 		from upande_packhouse.shelving_fill import fill_left
 	except ImportError:
-		return
+		return None
+	return fill_left(bucket_ids)
+
+
+def _cap_to_fill(out):
+	"""Each bucket's stems at most what is still in it (received less issued, discarded, rejected: the rule
+	allocation and shelving use); `nothing_left` when none are. A shelf line can outlive its stems."""
 	if not out:
 		return
-	left = {(str(k).upper(), v): q for (k, v), q in fill_left([b.bucket_id for b in out.values()]).items()}
+	found = _fill_left([b.bucket_id for b in out.values()])
+	if found is None:
+		return
+	left = {(str(k).upper(), v): q for (k, v), q in found.items()}
 	for key, b in out.items():
 		q = left.get((key, b.variety))
 		if q is None:

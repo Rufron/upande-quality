@@ -148,7 +148,7 @@ class TestShelfLineOutlivingItsStems(unittest.TestCase):
 	def _run(self, left):
 		rows = [_shelf("ofvgwm", "2026-11-01", variety="Ariya")]
 		rows[0].stem_qty = 100
-		with patch("upande_packhouse.shelving_fill.fill_left", return_value=left):
+		with patch.object(discard, "_fill_left", return_value=left):
 			return TestShelfBuckets._run(self, rows, [])["OFVGWM"]
 
 	def test_nothing_left_is_not_discardable(self):
