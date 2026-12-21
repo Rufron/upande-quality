@@ -1849,11 +1849,14 @@ def _harvest_freed_unreceived(bucket_id):
 	if not harvests or harvests[-1].custom_receiving_entry:
 		return None
 	latest = harvests[-1]
+	# one harvest session: the latest day's scans (a spray bucket graded in the field has several), never an older
+	# harvest of the bucket left unreceived -- merging those is the 2026-09-09 "e36be6" over-receipt
+	session = [h for h in harvests if h.posting_date == latest.posting_date and not h.custom_receiving_entry]
 	varieties = frappe.get_all(
 		"Stock Entry Detail", filters={"parent": latest.name}, pluck="item_code", distinct=True
 	)
 	return {
-		"start": harvests[0].name,
+		"start": session[0].name,
 		"latest": latest.name,
 		"days": frappe.utils.date_diff(frappe.utils.nowdate(), latest.posting_date),
 		"date": frappe.utils.formatdate(latest.posting_date),

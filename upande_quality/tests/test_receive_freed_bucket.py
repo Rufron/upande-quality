@@ -52,6 +52,10 @@ class UnitTestReceiveFreedBucket(UnitTestCase):
 		f = _freed([_h("SE-1", 20), _h("SE-2", 20)])
 		self.assertEqual((f["start"], f["latest"]), ("SE-1", "SE-2"))
 
+	def test_an_older_unreceived_harvest_is_never_merged_in(self):
+		f = _freed([_h("SE-OLD", 8), _h("SE-1", 20), _h("SE-2", 20)])
+		self.assertEqual((f["start"], f["latest"]), ("SE-1", "SE-2"))
+
 	def test_an_old_harvest_is_too_old_to_receive(self):
 		f = _freed([_h("SE-1", 8)], today="2026-12-19")
 		self.assertGreater(f["days"], api.FREED_HARVEST_DAYS)
