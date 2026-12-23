@@ -4741,6 +4741,70 @@ def fetchQcParameters():
 		frappe.throw(str(e))
 
 
+def _batch_buckets(recv_rows):
+	"""One row per bucket of a receiving batch, with the stems of every row of its receipt: a mixed bucket has a row
+	per variety and length, and counting only the first left the others out of quality control. The other details
+	are the first row's. A bucket with more than one receipt in the batch keeps its first."""
+	buckets = {}
+	for row in recv_rows:
+		key = (row.bucket_id or "").lower()
+		if key not in buckets:
+			buckets[key] = frappe._dict(row, stems=frappe.utils.flt(row.stems))
+		elif row.stock_entry == buckets[key].stock_entry:
+			buckets[key].stems += frappe.utils.flt(row.stems)
+	return list(buckets.values())
+
+
+def _split_by_variety(buckets):
+	"""The buckets sent for quality control with each bucket of several varieties as one entry per variety, so its
+	stems are reported and moved under their own variety. Its stems (and rejected stems) are taken in the order of
+	its receipt, never more of a variety than was received. Any other bucket is passed on as it came."""
+	entries = {b.get("stock_entry") for b in buckets if b.get("stock_entry")}
+	received = {}
+	if entries:
+		for r in frappe.get_all(
+			"Stock Entry Detail",
+			filters={"parent": ["in", list(entries)], "parenttype": "Stock Entry"},
+			fields=["parent", "item_code", "item_name", "qty", "t_warehouse", "basic_rate", "cost_center"],
+			order_by="parent asc, idx asc",
+			limit_page_length=0,
+		):
+			varieties = received.setdefault(r.parent, {})
+			if r.item_code in varieties:
+				varieties[r.item_code].qty += frappe.utils.flt(r.qty)
+			else:
+				varieties[r.item_code] = frappe._dict(r, qty=frappe.utils.flt(r.qty))
+
+	out = []
+	for bucket in buckets:
+		varieties = received.get(bucket.get("stock_entry")) or {}
+		left = int(bucket.get("stems") or 0)
+		if len(varieties) < 2 or left <= 0:
+			out.append(bucket)
+			continue
+		rejected_left = int(bucket.get("rejected_stems") or 0)
+		for item_code, r in varieties.items():
+			stems = min(left, int(r.qty))
+			if stems <= 0:
+				continue
+			rejected = min(rejected_left, stems)
+			left -= stems
+			rejected_left -= rejected
+			out.append(
+				dict(
+					bucket,
+					item_code=item_code,
+					item_name=r.item_name or "",
+					stems=stems,
+					rejected_stems=rejected,
+					warehouse=r.t_warehouse or bucket.get("warehouse") or "",
+					basic_rate=r.basic_rate or 0,
+					cost_center=r.cost_center or bucket.get("cost_center") or "",
+				)
+			)
+	return out
+
+
 @frappe.whitelist()
 def getBatchByBucket():
 	data = frappe.request.get_json()
@@ -4779,7 +4843,7 @@ def getBatchByBucket():
 	if not batch_no:
 		frappe.throw("No batch number found for bucket %s" % bucket_upper)
 
-	# 2. Base receiving rows for the batch (one per bucket). Simple, no self-joins.
+	# 2. Base receiving rows for the batch (one per variety and length of a bucket). Simple, no self-joins.
 	recv_rows = frappe.db.sql(
 		"""
         SELECT se.custom_bucket_id AS bucket_id, sei.qty AS stems,
@@ -4792,7 +4856,7 @@ def getBatchByBucket():
         WHERE se.custom_receiving_batch_id = %s
           AND se.stock_entry_type IN ('Receiving', 'Late Receipt')
           AND se.docstatus = 1
-        ORDER BY se.creation ASC
+        ORDER BY se.creation ASC, sei.idx ASC
     """,
 		(batch_no,),
 		as_dict=1,
@@ -4843,14 +4907,10 @@ def getBatchByBucket():
 	# 4. Build the bucket list (Python, in-memory).
 	buckets = []
 	total_stems = 0
-	seen = set()
 	has_active_quarantine = False
 
-	for row in recv_rows:
+	for row in _batch_buckets(recv_rows):
 		bid_lower = (row.bucket_id or "").lower()
-		if bid_lower in seen:
-			continue
-		seen.add(bid_lower)
 		bid_upper = (row.bucket_id or "").upper()
 
 		net_q = int((q_in.get(bid_lower, 0) or 0) - (q_out.get(bid_lower, 0) or 0))
@@ -6615,6 +6675,20 @@ def _bucket_contents(shelf_bucket_id, receipt_rows):
 	return [{"variety": v, "stem_length": ln, "stems": n} for (v, ln), n in merged.items()]
 
 
+def _refilled_since(shelved_on, entries, anchor):
+	"""True when the bucket was harvested into again after `shelved_on`, up to the `anchor` entry of the fill being
+	looked at: that shelving held an earlier fill, so its farm, length and shelf are not this one's."""
+	if not (shelved_on and anchor):
+		return False
+	shelved_at = frappe.utils.get_datetime(shelved_on)
+	anchor_at = frappe.utils.get_datetime(anchor.get("creation"))
+	return any(
+		se.get("stock_entry_type") == "Harvesting"
+		and shelved_at < frappe.utils.get_datetime(se.get("creation")) <= anchor_at
+		for se in entries
+	)
+
+
 @frappe.whitelist()
 def getTraceability():
 	# getTraceability — bucket/bunch journey for the mobile Traceability scan.
@@ -6745,8 +6819,8 @@ def getTraceability():
 			# is defined by the most recent Grading/Receiving (the current contents);
 			# we keep entries of that same variety within WINDOW_DAYS of it.
 			session_ses = []
+			anchor = None
 			if all_ses:
-				anchor = None
 				if anchor_grading_name:
 					for se in all_ses:
 						if se.get("name") == anchor_grading_name:
@@ -6879,7 +6953,7 @@ def getTraceability():
 							order_by="shelved_on desc",
 							limit=1,
 						)
-						if log_rows:
+						if log_rows and not _refilled_since(log_rows[0].get("shelved_on"), all_ses, anchor):
 							lr = log_rows[0]
 							shelf = {
 								"parent": lr.get("shelf"),
@@ -11660,7 +11734,7 @@ def submitBatchQuality():
 	variety_greenhouse = {}
 	variety_farm = {}
 
-	for bucket in buckets_data:
+	for bucket in _split_by_variety(buckets_data):
 		bucket_id = (bucket.get("bucket_id") or "").upper()
 		bucket_stems = int(bucket.get("stems") or 0)
 		bucket_selected = bucket.get("selected", False)
@@ -12027,7 +12101,10 @@ def submitBatchQuality():
 		"total_quarantined": total_quarantined_stems,
 		"total_rejected": total_rejected_stems,
 		"varieties_processed": len(variety_groups),
-		"buckets_processed": sum(g["bucket_count"] for g in variety_groups.values()),
+		# a bucket of several varieties is in several groups, and is still one bucket
+		"buckets_processed": len(
+			{(b.get("bucket_id") or "").upper() for b in buckets_data} - set(skipped_buckets)
+		),
 		"buckets_skipped": len(skipped_buckets),
 		"corrective_actions_raised": len(corrective_action_reports),
 	}
