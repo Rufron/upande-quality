@@ -25,6 +25,11 @@ def _patch(where=None, lot=None):
 
 
 class UnitTestBucketReturnCheck(UnitTestCase):
+	def setUp(self):
+		# the time a decision is stamped with reads System Settings, through the get_doc these tests replace: on a
+		# site that has not cached them yet they would get the replacement
+		br.frappe.utils.now_datetime()
+
 	def test_an_empty_bucket_is_added(self):
 		a, b = _patch()
 		with a, b:

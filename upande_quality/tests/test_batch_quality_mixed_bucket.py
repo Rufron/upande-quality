@@ -129,6 +129,11 @@ class UnitTestSplitByVariety(UnitTestCase):
 
 
 class UnitTestSubmitBatchQuality(UnitTestCase):
+	def setUp(self):
+		# the times written read System Settings: read here, before the database is replaced, or a site that has not
+		# cached them yet would cache them empty for every test after
+		frappe.utils.now_datetime()
+
 	def _submit(self, buckets, details):
 		"""The stems each stock entry moves, and the response, of quarantining the selected buckets."""
 		request = MagicMock()
